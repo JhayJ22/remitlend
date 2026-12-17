@@ -210,3 +210,13 @@ mutation payloads, success/error toasts, history accordion, empty history state.
 No existing tables are modified. The `consent_ledger` table and `consent_effective` view
 are purely additive. No OpenAPI changes are required beyond the new routes (the Swagger
 JSDoc in `userRoutes.ts` documents them). No frontend build changes.
+
+---
+
+## Related: Journal Ledger (#957)
+
+Consent records are not financial postings. The balanced, append-only journal
+introduced for issue #957 is documented separately in `docs/DATABASE.md` and the
+money/data-lineage documentation. This consent ledger remains the source of truth
+for processing grants and revocations only; it does not carry balances, custody,
+or transfer authority.

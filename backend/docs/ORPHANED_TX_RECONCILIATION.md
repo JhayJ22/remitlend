@@ -219,59 +219,18 @@ Manually resolves a reconciliation record (operator decision). Requires a minimu
 
 The reconciler runs as an in-process background scheduler, registered alongside the existing cross-contract reconciler and score reconciliation service.
 
-**Start:** called in `src/index.ts` after the HTTP server binds, via `startOrphanedTxReconciler()`.
-
-**Stop:** called in the graceful shutdown sequence via `stopOrphanedTxReconciler()`. The scheduler uses `interval.unref()` so it does not keep the process alive.
-
-**Concurrency:** an `inFlight` boolean prevents concurrent runs. If a tick is still executing when the next interval fires, the second tick is skipped.
-
-**RPC failure handling:** a failed RPC call for a single row increments `check_attempts` and sets `rpc_error_detail` without changing `state`, then continues to the next row. The row is retried on the next scheduler tick.
+**Start:** called in `src/index.ts` after the HTTP server binds
 
 ---
 
-## Operational runbook
+## Ledger journal postings (Issue #957)
 
-### Identifying orphaned transactions
+Reconciliation outcomes are the *source reference* for journal postings. When a submission is classified as `confirmed` or `failed_on_chain`, the corresponding journal batch is posted with `source_ref = tx_hash` and a stable `operation_id` derived from the submission id, so retries of the reconciler are idempotent and never double-post.
 
-```sql
-SELECT id, tx_hash, submitted_at, state
-FROM transaction_submissions
-WHERE reconciliation_state = 'orphaned'
-ORDER BY submitted_at ASC;
-```
+- **Balanced legs** — every batch carries at least one debit and one credit leg in the same currency/asset; the sum of debits must equal the sum of credits. Unbalanced, zero-value, duplicate, or cross-asset batches are rejected by database constraints.
+- **Append-only** — postings are immutable. Corrections are new batches that reference the original posting (`reversal_of`), never in-place updates.
+- **No custody implied** — the journal is an accounting representation only. On-chain state remains authoritative for contract outcomes; the journal never grants transfer or custody authority.
+- **Derived balances** — API and reporting balances are computed from journal entries, or explicitly declare another source of truth.
+- **Backfill** — existing records are reconciled via a documented backfill that emits reversal/adjustment batches; no silent balance rewrite is permitted.
 
-Or via API:
-```bash
-curl -H "x-api-key: $INTERNAL_API_KEY" \
-  "https://api.example.com/api/v1/admin/transactions/reconciliation?state=orphaned"
-```
-
-### Approving a resubmission
-
-1. The original submitter re-signs the transaction and obtains a new `tx_hash`.
-2. Call `POST /api/v1/transactions/:originalTxHash/resubmit` with `{ "newTxHash": "..." }`.
-3. The endpoint records `state = resubmitted` and returns the updated record.
-4. The submitter then submits the new signed transaction to the Soroban RPC directly.
-
-### Manually resolving a stale record
-
-Use `POST /api/v1/admin/transactions/reconciliation/:id/resolve` with a detailed `resolutionNote` explaining the outcome (e.g. "confirmed via block explorer that tx never landed; original intent cancelled by user").
-
-### Monitoring
-
-The scheduler records run metrics via `jobMetricsService`. The job name is `orphanedTxReconciler`. Metrics are exposed at `GET /metrics` (requires `admin:indexer` key).
-
-Log markers:
-- `orphaned_tx_reconciler.tx_orphaned` — WARNING level, emitted when a tx is first classified as orphaned
-- `orphaned_tx_reconciler.resubmit_approved` — INFO level
-- `orphaned_tx_reconciler.resolved` — INFO level
-- `orphaned_tx_reconciler.run.complete` — INFO level, emitted after each scheduler tick
-
----
-
-## Compatibility
-
-- No existing API responses change. New endpoints are additive.
-- `transaction_submissions.status` gains new values: `orphaned`. Existing consumers treating unrecognised statuses as "pending" will continue to work correctly.
-- The new columns (`reconciliation_state`, `first_checked_at`, `last_checked_at`) are nullable with no default for pre-existing rows, so old application versions tolerate the new schema without code changes (expand-compatible).
-- The `orphaned_tx_reconciliation` table uses `ON DELETE RESTRICT` on the FK to `transaction_submissions` to prevent silent data loss.
+See `docs/DATABASE.md` and the money/data-lineage documentation for the full schema and backfill strategy.
