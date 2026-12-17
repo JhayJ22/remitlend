@@ -67,6 +67,69 @@ fresh idempotency key must be submitted.
 
 ---
 
+## Read-Only Preview (Issue #985)
+
+Before executing a recovery action, operators can request a **read-only
+preview** that resolves the current operation state, the proposed action, the
+affected identifiers, and the preconditions that must hold for execution.
+
+### Guarantees
+
+- **No writes.** The preview endpoint performs no database writes, no state
+transitions, and no external side effects. It is safe to call repeatedly.
+- **Estimates are labelled.** Any value that is computed rather than read from
+  authoritative state (e.g. projected row counts, expected event counts) is
+  explicitly marked as an estimate in the response.
+- **External dependencies are labelled.** Any precondition that depends on an
+  external system (indexer, RPC node, on-chain state) is listed under
+  `external_dependencies` with its current observed status. A dependency that
+  cannot be reached is reported as `unknown`, never as `ok`.
+- **No existence probing.** Unauthorized callers receive the same `403`/`404`
+  response regardless of whether the target record exists. Preview responses
+  minimize sensitive fields (no raw payloads, secrets, or PII beyond the
+  identifiers required to confirm the target).
+- **Not an authorization bypass.** A successful preview does not grant
+  permission to execute. Execution still requires the full JWT + scoped API
+  key + operator signature + approval reference controls described above.
+- **Not a state guarantee.** Mutable state may change between preview and
+  execution. The preview is advisory only.
+
+### Preview Version Binding
+
+Each preview response includes a short-lived `preview_version` (opaque token,
+TTL configurable, default 5 minutes) bound to:
+
+- the resolved operation state (record id, status, `payload_hash`),
+- the proposed action type and affected identifiers,
+- the preconditions evaluated at preview time.
+
+Execution requests must include the `preview_version` they were based on. The
+executor rejects a stale or mismatched preview (state changed, TTL expired, or
+`payload_hash` differs) with `409 Conflict` and a machine-readable
+`preview_stale` reason. On acceptance, execution **re-computes all
+authorization and state checks atomically** inside the same transaction that
+claims the `pending → executing` transition; the preview is never trusted as
+authorization.
+
+### Preview & Execution Audit
+
+Preview and execution are audited **separately** so that intent and effect can
+be correlated without conflating them:
+
+| Action | When |
+|---|---|
+| `OPERATOR_RECOVERY_PREVIEWED` | On `POST /recovery-actions/:id/preview` (read-only) |
+| `OPERATOR_RECOVERY_EXECUTING` | Immediately before executor runs |
+| `OPERATOR_RECOVERY_COMPLETED` | On success |
+| `OPERATOR_RECOVERY_FAILED` | On executor error |
+
+Both preview and execution audit entries record the **actor**, the **reason**
+(reason code + note), and a **correlation ID** so a preview can be linked to
+the execution it informed. Preview audit entries are written even though the
+preview itself performs no state writes to the recovery record.
+
+---
+
 ## API Endpoints
 
 All endpoints require `Authorization: Bearer <jwt>` (admin role) **and**
@@ -78,7 +141,8 @@ All endpoints require `Authorization: Bearer <jwt>` (admin role) **and**
 | `GET` | `/admin/recovery-actions` | List actions (filterable by operator_id, action_type, status, approval_reference; keyset pagination via `cursor`). |
 | `POST` | `/admin/recovery-actions` | Submit a new signed recovery action (returns `201`). |
 | `GET` | `/admin/recovery-actions/:id` | Fetch a single record. |
-| `POST` | `/admin/recovery-actions/:id/execute` | Execute a pending action exactly once. |
+| `POST` | `/admin/recovery-actions/:id/preview` | Read-only preview of the resolved state, proposed action, affected identifiers, and preconditions. Returns a short-lived `preview_version`. |
+| `POST` | `/admin/recovery-actions/:id/execute` | Execute a pending action exactly once. Requires a current `preview_version`. |
 | `POST` | `/admin/recovery-actions/:id/reject` | Cancel a pending action. |
 
 ### POST /admin/recovery-actions
@@ -180,6 +244,7 @@ Every state transition appends a row to `audit_logs`:
 | Action | When |
 |---|---|
 | `OPERATOR_RECOVERY_CREATED` | On `POST /recovery-actions` |
+| `OPERATOR_RECOVERY_PREVIEWED` | On `POST /recovery-actions/:id/preview` (read-only) |
 | `OPERATOR_RECOVERY_EXECUTING` | Immediately before executor runs |
 | `OPERATOR_RECOVERY_COMPLETED` | On success |
 | `OPERATOR_RECOVERY_FAILED` | On executor error |
@@ -203,19 +268,7 @@ endpoints (actor, method+path, sanitized body, IP, HTTP status).
    re-executing the action. The `idempotency_key` UNIQUE constraint on the table
    provides a database-level second line of defence.
 5. The claim transition (`pending → executing`) is a single conditional UPDATE.
-   Concurrent or replayed executions cannot both proceed.
-
----
-
-## Migration
-
-`backend/migrations/1809000000000_operator-recovery-actions.js`
-
-Run with the standard migration command:
-
-```bash
-npm run db:migrate
-```
-
-The migration creates `operator_recovery_actions` and the immutability trigger.
-It is fully reversible via `down`.
+   Concurrent or replayed executions cannot both claim the same action.
+6. Preview is strictly read-only and never authorizes execution. Execution
+   rejects stale `preview_version` tokens and re-computes authorization and
+   state checks atomically at claim time.
