@@ -1,7 +1,7 @@
 # Adaptive Catch-Up Scheduling Design
 
 **Status**: Design Phase  
-**Version**: 1.0  
+**Version**: 1.1  
 **Date**: 2026-10-16
 
 ## Executive Summary
@@ -15,6 +15,7 @@ Replace the fixed 30-second poll interval in EventIndexer with an adaptive sched
 3. **Maintain backward compatibility** with all existing API consumers and deployed contracts
 4. **Add observability** for indexer scheduling decisions and health
 5. **Enable operators** to tune behavior via environment variables
+6. **Isolate replay checkpoints** per consumer/projection and decoder/schema version so projections can advance independently
 
 ## Algorithm Overview
 
@@ -83,6 +84,78 @@ capped at: base_interval + backoff_max_ms
 
 Backoff applied to all modes on RPC failures
 ```
+
+## Per-Consumer Replay Checkpoints
+
+Multiple projections (e.g. balances, activity feed, notifications) may consume the same canonical events at different speeds and with different decoders. A single shared progress marker would let a fast consumer skip work still required by a slower one, so replay progress is keyed by the full consumer identity.
+
+### Checkpoint Key
+
+```
+(network, contract, consumer, decoder_version)
+```
+
+- `network`: chain/network identifier (e.g. `testnet`, `mainnet`)
+- `contract`: contract address being indexed
+- `consumer`: projection/consumer name (e.g. `balances`, `activity_feed`)
+- `decoder_version`: schema/decoder version string (e.g. `v1`, `v2`)
+
+### Checkpoint Table
+
+```sql
+CREATE TABLE indexer_replay_checkpoints (
+  id SERIAL PRIMARY KEY,
+  network VARCHAR(32) NOT NULL,
+  contract VARCHAR(56) NOT NULL,
+  consumer VARCHAR(64) NOT NULL,
+  decoder_version VARCHAR(32) NOT NULL,
+
+  -- Highest ledger fully committed by this consumer
+  last_committed_ledger BIGINT NOT NULL DEFAULT 0,
+  -- Monotonic guard: never regress below this value
+  high_water_ledger BIGINT NOT NULL DEFAULT 0,
+
+  -- Failed range tracking for diagnostics/metrics
+  last_failed_from_ledger BIGINT,
+  last_failed_to_ledger BIGINT,
+  last_error_message TEXT,
+
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+  UNIQUE (network, contract, consumer, decoder_version)
+);
+```
+
+### Commit Semantics
+
+1. A consumer reads events from `last_committed_ledger + 1` up to the batch end.
+2. The projection batch is applied inside a single DB transaction.
+3. The checkpoint is advanced **only after** the projection batch commits, in the same transaction where possible, and only monotonically (`new_ledger > high_water_ledger`).
+4. On process failure mid-batch, the transaction rolls back and the checkpoint remains at the last committed ledger; replay resumes from there.
+5. Replay is idempotent: projections must upsert by event identity so re-processing a ledger after a crash produces no duplicate state changes.
+
+### Decoder / Schema Version Changes
+
+A checkpoint is bound to its `decoder_version`. When a consumer's decoder version changes:
+
+- The new version starts from a fresh checkpoint key (no implicit reuse of the old version's progress).
+- Operators must either trigger an **explicit rebuild** for the new version, or record a **compatibility declaration** stating the new decoder can safely resume from the previous version's checkpoint (in which case the checkpoint is seeded from the prior version's `high_water_ledger`).
+- No decoder-version change may silently alter the active projection; rebuilds run against the new key and promotion is gated (see Promotion Guards).
+
+### Promotion Guards
+
+- Shadow rebuilds write to the new `(consumer, decoder_version)` checkpoint only.
+- Promotion of a rebuilt projection requires the new checkpoint to have caught up to the active checkpoint's `high_water_ledger` and to have no unresolved failed ranges.
+- Promotion never mutates the active checkpoint key implicitly; it is an explicit operator action.
+
+### Metrics (Per Consumer)
+
+- `indexer_consumer_lag_ledgers{network,contract,consumer,decoder_version}` (gauge) - chain tip minus `last_committed_ledger`
+- `indexer_consumer_failed_ranges{network,contract,consumer,decoder_version}` (gauge) - count of unresolved failed ranges
+- `indexer_consumer_checkpoint_ledger{network,contract,consumer,decoder_version}` (gauge) - current committed ledger
+
+Labels are limited to operational identifiers (network, contract, consumer, decoder version). No user PII is included in metrics or logs.
 
 ## State Persistence
 
@@ -233,90 +306,6 @@ INDEXER_ADAPTIVE_SCHEDULING=true
 - **Recovery**: After RPC recovers, scheduler adjusts based on lag
 
 ### Scenario 3: Ledger Gap + Slow Recovery
-- **Gap detected**: 200-ledger gap
-- **Catch-Up mode**: 3s interval, 500 batch
-- **RPC slow**: Backoff kicks in (5s → 15s → 45s)
-- **Recovery**: RPC recovers, backoff resets, catch-up continues
-- **Caught up**: Lag ≤ 50, return to Caught-Up mode
-
-## Governed Data-Access Request Workflow for Analysts
-
-Sensitive analytical datasets (e.g., per-account loan history, indexed event streams) require a governed, auditable access workflow. This section defines the contract for that workflow so that grants are purpose-bound, minimal, time-limited, and attributable.
-
-### Supported States
-
-An access request moves through the following states:
-
-| State | Meaning |
-|-------|---------|
-| `requested` | Analyst submitted a request; awaiting approver decision |
-| `approved` | Approver accepted the request; grant not yet issued |
-| `granted` | Access is active until `expires_at` |
-| `denied` | Approver rejected the request (terminal) |
-| `revoked` | An active grant was withdrawn before expiry (terminal) |
-| `expired` | Grant lapsed past `expires_at` (terminal, set by the sweeper) |
-
-### Transition Rules
-
-Valid transitions (all others are rejected with `409 Conflict` and no side effects):
-
-- `requested → approved` (by designated approver)
-- `requested → denied` (by designated approver)
-- `approved → granted` (by grantor/system)
-- `granted → revoked` (by approver or grantor)
-- `granted → expired` (by system sweeper only)
-
-Stale actions (e.g., approving an already-`granted` request, revoking an `expired` grant) are rejected atomically; the request row is not mutated and no audit record is written for the rejected attempt beyond a `rejected_transition` log line.
-
-### Input Constraints
-
-A request is rejected at creation (`422 Unprocessable Entity`) unless all of the following hold:
-
-- **Stated purpose**: `purpose` is a non-empty string (≤ 500 chars) describing the analytical question.
-- **Minimal dataset**: `dataset_scope` is a non-empty allow-listed set of dataset identifiers; wildcard/`*` scopes are rejected.
-- **Bounded expiry**: `expires_at` is in the future and no more than `MAX_ACCESS_TTL` (default 30 days) from `requested_at`.
-- **Designated approver**: `approver_id` is present and **must differ from** `requester_id` (no self-approval).
-
-### Authorization & Consent
-
-- Only the designated `approver_id` may transition `requested → approved|denied`.
-- Only a grantor (role `data:grant`) or the system may transition `approved → granted`.
-- The requester can never approve or grant their own request, even if they hold the approver role.
-- Revocation requires the approver, the grantor, or an admin with `data:revoke` scope.
-
-### Audit Log
-
-Every `granted`, `revoked`, and `expired` transition writes an immutable audit record:
-
-```json
-{
-  "event": "data_access_granted",
-  "request_id": "dar_01H...",
-  "actor_id": "user_123",
-  "actor_role": "data:grant",
-  "requester_id": "user_456",
-  "dataset_scope": ["loan_history", "indexed_events"],
-  "purpose": "Q4 delinquency cohort analysis",
-  "expires_at": "2026-11-15T00:00:00Z",
-  "timestamp": "2026-10-16T12:00:00Z",
-  "reason": null
-}
-```
-
-Revocations and expirations include a `reason` (`manual_revoke` or `ttl_expired`). Audit records are append-only and never updated or deleted.
-
-### Automatic Expiry
-
-A scheduled sweeper transitions `granted` requests whose `expires_at` has passed to `expired`, writes the corresponding audit record, and removes the effective permission. The sweeper is idempotent: re-running it on an already-`expired` request is a no-op.
-
-### Persistence & Compatibility
-
-- New table `data_access_requests` (id, requester_id, approver_id, purpose, dataset_scope JSONB, state, requested_at, expires_at, decided_at, revoked_at, reason).
-- New append-only table `data_access_audit_log`.
-- These are additive; no existing indexer tables or API responses change shape. Existing `/indexer/status` consumers are unaffected.
-
-### Failure Behavior
-
-- Invalid transitions and constraint violations return `4xx` with a machine-readable `code` and leave persisted state unchanged (no partial grants).
-- Grant issuance and audit write occur in a single transaction; if the audit write fails, the grant is rolled back.
-- Dependency failures (DB unavailable) surface as `503` and are safe to retry; the sweeper retries on the next tick.
+- **Gap detected**: 200-ledger gap between last committed ledger and chain tip
+- **Recovery**: Scheduler enters Catch-Up mode, processes in 500-ledger batches
+- **Per-consumer**: Each consumer resumes from its own `last_committed_ledger`; a consumer that failed mid-batch replays from its last committed ledger without affecting others
