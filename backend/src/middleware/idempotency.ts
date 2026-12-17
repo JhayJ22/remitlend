@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import { createHash } from 'node:crypto';
 import { cacheService } from '../services/cacheService.js';
 import logger from '../utils/logger.js';
 import { AppError } from '../errors/AppError.js';
@@ -11,13 +12,60 @@ const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 interface CachedResponse {
   status: number;
   body: unknown;
+  fingerprint: string;
+  actorId: string;
+  operation: string;
 }
+
+/**
+ * Canonicalize a value so that semantically identical payloads produce the
+ * same fingerprint regardless of object key ordering.
+ */
+const canonicalize = (value: unknown): unknown => {
+  if (Array.isArray(value)) {
+    return value.map(canonicalize);
+  }
+  if (value && typeof value === 'object') {
+    const entries = Object.keys(value as Record<string, unknown>)
+      .sort()
+      .map((k) => [k, canonicalize((value as Record<string, unknown>)[k])]);
+    return Object.fromEntries(entries);
+  }
+  return value;
+};
+
+/**
+ * Compute a canonical request fingerprint covering method, route operation,
+ * financial resource boundary, and request body.
+ */
+const computeFingerprint = (req: Request): string => {
+  const operation = `${req.method} ${req.baseUrl || ''}${req.route?.path ?? req.path}`;
+  const resourceBoundary = req.params?.id ?? req.params?.accountId ?? req.params?.resourceId ?? '';
+  const payload = canonicalize({
+    operation,
+    resourceBoundary,
+    query: canonicalize(req.query ?? {}),
+    body: canonicalize(req.body ?? {}),
+  });
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+};
+
+/**
+ * Resolve the authenticated actor identifier used to scope idempotency keys.
+ */
+const resolveActorId = (req: Request): string => {
+  const user = (req as Request & { user?: { id?: string; sub?: string } }).user;
+  return user?.id ?? user?.sub ?? 'anonymous';
+};
 
 /**
  * Middleware to handle Idempotency-Key headers.
  * - For write operations (POST/PUT/PATCH/DELETE), an Idempotency-Key is REQUIRED
- * - If the key exists in cache, returns the cached response
- * - Otherwise, captures and caches the response
+ * - Keys are scoped to authenticated actor, route operation, and financial
+ *   resource boundary so they cannot collide across actors or operations
+ * - A canonical request fingerprint is stored; same-key/same-request retries
+ *   return the original result, while same-key/different-request reuse returns
+ *   a typed conflict and is audited
  * - Enforces that duplicate keys within 24h return the same response
  */
 export const idempotencyMiddleware = async (
@@ -49,10 +97,28 @@ export const idempotencyMiddleware = async (
   }
 
   try {
-    const cacheKey = `idemp:${key}`;
+    const actorId = resolveActorId(req);
+    const operation = `${req.method} ${req.baseUrl || ''}${req.route?.path ?? req.path}`;
+    const fingerprint = computeFingerprint(req);
+    const cacheKey = `idemp:${actorId}:${operation}:${key}`;
     const cached = await cacheService.get<CachedResponse>(cacheKey);
 
     if (cached) {
+      if (cached.fingerprint !== fingerprint) {
+        logger.warn('Idempotency key reused with mismatched request fingerprint', {
+          actorId,
+          operation,
+          key,
+          url: req.originalUrl,
+          method: req.method,
+        });
+        return next(
+          AppError.conflict(
+            'Idempotency-Key was already used with a different request payload',
+          ),
+        );
+      }
+
       logger.info(`Idempotency hit for key: ${key}`, {
         url: req.originalUrl,
         method: req.method,
@@ -112,6 +178,9 @@ export const idempotencyMiddleware = async (
             {
               status: res.statusCode,
               body: responseBody,
+              fingerprint,
+              actorId,
+              operation,
             },
             IDEMPOTENCY_TTL,
           );
