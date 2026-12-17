@@ -219,59 +219,76 @@ Manually resolves a reconciliation record (operator decision). Requires a minimu
 
 The reconciler runs as an in-process background scheduler, registered alongside the existing cross-contract reconciler and score reconciliation service.
 
-**Start:** called in `src/index.ts` after the HTTP server binds, via `startOrphanedTxReconciler()`.
-
-**Stop:** called in the graceful shutdown sequence via `stopOrphanedTxReconciler()`. The scheduler uses `interval.unref()` so it does not keep the process alive.
-
-**Concurrency:** an `inFlight` boolean prevents concurrent runs. If a tick is still executing when the next interval fires, the second tick is skipped.
-
-**RPC failure handling:** a failed RPC call for a single row increments `check_attempts` and sets `rpc_error_detail` without changing `state`, then continues to the next row. The row is retried on the next scheduler tick.
+**Start:** called in `src/index.ts` after the HTTP server binds
 
 ---
 
-## Operational runbook
+## Payment returns and disputes (compensating entries)
 
-### Identifying orphaned transactions
+> **Issue #961** — A settled payment can later be returned, rejected, or disputed. The original payment status and its journal postings are **never overwritten or deleted**; instead, exceptions are recorded as append-only compensating financial entries linked to the original payment. This preserves the evidence needed to explain balances and to safely retry recovery.
 
-```sql
-SELECT id, tx_hash, submitted_at, state
-FROM transaction_submissions
-WHERE reconciliation_state = 'orphaned'
-ORDER BY submitted_at ASC;
+### Exception states
+
+```
+payment (settled)
+      │
+      ▼ (provider notice or operator action)
+  exception_recorded ──► review_required   (conflicting evidence; balances untouched)
+      │                        │
+      ▼ (operator decision)    ▼ (operator decision)
+  reversed (full)          reversed (full)
+  partially_reversed       partially_reversed
+      │
+      ▼
+  resolved
 ```
 
-Or via API:
-```bash
-curl -H "x-api-key: $INTERNAL_API_KEY" \
-  "https://api.example.com/api/v1/admin/transactions/reconciliation?state=orphaned"
-```
+- `exception_recorded` — a return/rejection/dispute notice was accepted and a compensating entry was posted (or queued).
+- `review_required` — a notice conflicts with previously recorded evidence (e.g. different amount, different reason code, or a dispute after a full reversal). **No balance mutation occurs in this state.**
+- `partially_reversed` / `reversed` — compensating postings have been applied up to the remaining reversible amount.
+- `resolved` — an operator has closed the exception (terminal).
 
-### Approving a resubmission
+### Evidence model
 
-1. The original submitter re-signs the transaction and obtains a new `tx_hash`.
-2. Call `POST /api/v1/transactions/:originalTxHash/resubmit` with `{ "newTxHash": "..." }`.
-3. The endpoint records `state = resubmitted` and returns the updated record.
-4. The submitter then submits the new signed transaction to the Soroban RPC directly.
+Each exception record stores, distinctly:
 
-### Manually resolving a stale record
+| Field | Meaning |
+|---|---|
+| `source` | Where the notice came from (`provider`, `chain`, `operator`) |
+| `evidence_ref` | Provider notice id / chain tx hash / operator ticket reference |
+| `reason_code` | Normalized reason code (e.g. `RETURN_INSUFFICIENT_FUNDS`, `DISPUTE_UNAUTHORIZED`) |
+| `actor` | Who recorded it (provider id, system, or operator identity) |
+| `recorded_at` / `updated_at` | Timestamps |
 
-Use `POST /api/v1/admin/transactions/reconciliation/:id/resolve` with a detailed `resolutionNote` explaining the outcome (e.g. "confirmed via block explorer that tx never landed; original intent cancelled by user").
+Provider evidence, chain evidence, and operator decisions are kept as separate records — an operator decision never rewrites provider evidence.
 
-### Monitoring
+### Compensating postings
 
-The scheduler records run metrics via `jobMetricsService`. The job name is `orphanedTxReconciler`. Metrics are exposed at `GET /metrics` (requires `admin:indexer` key).
+- Every compensating posting references the **original journal batch** (`original_journal_batch_id`).
+- The sum of compensating postings for a batch **cannot exceed its remaining reversible amount**; attempts beyond that are rejected.
+- Postings are append-only: the original batch and its lines are immutable.
+- If the journal write fails, the exception record and its posting are rolled back together (single transaction) so no partial compensation is left behind.
 
-Log markers:
-- `orphaned_tx_reconciler.tx_orphaned` — WARNING level, emitted when a tx is first classified as orphaned
-- `orphaned_tx_reconciler.resubmit_approved` — INFO level
-- `orphaned_tx_reconciler.resolved` — INFO level
-- `orphaned_tx_reconciler.run.complete` — INFO level, emitted after each scheduler tick
+### Idempotency and conflicts
 
----
+- Duplicate provider notices (same `source` + `evidence_ref`) are **idempotent** — the existing record is returned and no new posting is created.
+- Conflicting notices (same payment, different amount/reason, or out-of-order notices) move the exception to `review_required` and **do not mutate balances**.
+- Out-of-order notices are accepted as evidence but never applied until the conflict is resolved by an operator.
 
-## Compatibility
+### Views
 
-- No existing API responses change. New endpoints are additive.
-- `transaction_submissions.status` gains new values: `orphaned`. Existing consumers treating unrecognised statuses as "pending" will continue to work correctly.
-- The new columns (`reconciliation_state`, `first_checked_at`, `last_checked_at`) are nullable with no default for pre-existing rows, so old application versions tolerate the new schema without code changes (expand-compatible).
-- The `orphaned_tx_reconciliation` table uses `ON DELETE RESTRICT` on the FK to `transaction_submissions` to prevent silent data loss.
+Borrower and lender views report three distinct amounts per payment:
+
+- **original** — the settled amount of the original payment
+- **reversed** — the sum of applied compensating postings
+- **unresolved** — amounts tied to exceptions in `exception_recorded` / `review_required` that have not yet been applied
+
+### Operator actions
+
+| Action | Effect |
+|---|---|
+| `POST /api/v1/admin/payments/:id/exceptions/:exceptionId/resolve` | Records an operator decision (requires a note); applies or rejects the compensating posting |
+| `POST /api/v1/admin/payments/:id/exceptions/:exceptionId/reverse` | Applies a partial or full compensating posting up to the remaining reversible amount |
+| `GET /api/v1/admin/payments/:id/exceptions` | Lists exception records with evidence and posting status |
+
+Unauthorized resolution attempts (missing `admin:payments` scope or actor mismatch) are rejected with 403 and leave state unchanged.
