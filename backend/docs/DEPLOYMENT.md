@@ -33,3 +33,63 @@ line as well, allowing correlation across services.
 
 Logs can be correlated in production by filtering on `requestId` (single request) or
 `traceId` (cross-service trace).
+
+## Configuration Ownership
+
+This section is the canonical ownership map for runtime environment variables. Each
+setting has exactly one source of truth; other locations (`.env.example`, Docker Compose,
+CI, deployment manifests) must mirror it and never redefine it. When a value appears in
+more than one place, the precedence rule below applies.
+
+### Precedence rule
+
+1. **Runtime schema** (`backend/src/config/env.ts` or equivalent validation module) is the
+   canonical definition of name, type, requiredness, and allowed environments.
+2. **Deployment manifests / CI secrets** supply values at deploy time and override
+   `.env.example` defaults.
+3. **`.env.example`** documents local defaults only and must never contain real secrets.
+4. **This document** is the canonical human-readable reference; CI verifies it matches the
+   runtime schema.
+
+### Ownership map
+
+| Variable | Consuming service | Validation location | Allowed environments | Secret? | Documentation |
+|----------|-------------------|---------------------|----------------------|---------|---------------|
+| `NODE_ENV` | backend | runtime schema | all | no | this section |
+| `PORT` | backend | runtime schema | all | no | this section |
+| `DATABASE_URL` | backend | runtime schema | all | yes | this section |
+| `REDIS_URL` | backend | runtime schema | all | yes | this section |
+| `SOROBAN_RPC_URL` | backend | runtime schema | all | no | this section |
+| `SOROBAN_NETWORK_PASSPHRASE` | backend | runtime schema | all | no | this section |
+| `CONTRACT_ID` | backend | runtime schema | all | no | this section |
+| `JWT_SECRET` | backend | runtime schema | all | yes | this section |
+| `LOG_LEVEL` | backend | runtime schema | all | no | this section |
+| `WEBHOOK_SIGNING_SECRET` | backend | runtime schema | all | yes | this section |
+| `DEPLOY_ENVIRONMENT` | deployment manifests | CI validation | staging, production | no | this section |
+| `GENERATED_BUILD_ID` | deployment manifests | CI validation | all | no | this section |
+
+Generated and deployment-only values (e.g. `GENERATED_BUILD_ID`, `DEPLOY_ENVIRONMENT`) are
+produced by the deployment pipeline and are not expected in `.env.example`.
+
+### Network and contract identifier safety
+
+Network and contract identifiers (`SOROBAN_RPC_URL`, `SOROBAN_NETWORK_PASSPHRASE`,
+`CONTRACT_ID`) must be explicitly set per environment. They must not silently default to
+production values in non-production environments, or to testnet values in production. The
+runtime schema rejects missing or mismatched identifiers when `NODE_ENV` does not match the
+configured network, and CI fails if a non-production manifest references a production
+contract or RPC endpoint.
+
+### Consistency checks
+
+CI runs a configuration consistency check that compares this ownership map, the runtime
+schema, and `.env.example`. It reports:
+
+- **Missing entries**: variables present in the runtime schema but absent from this map.
+- **Unknown entries**: variables listed here or in `.env.example` that the schema does not
+  recognize.
+- **Misclassified entries**: secret variables marked non-secret (or vice versa), or
+  variables whose allowed environments disagree with the schema.
+
+Fixtures for missing, unknown, and misclassified variables live alongside the check so
+regressions are caught before merge.
