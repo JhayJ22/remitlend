@@ -257,3 +257,6 @@ This project is licensed under the ISC License. See the `LICENSE` file for detai
 
 <!-- handsoff-issue-716 -->
 - #716: contracts: add accounting invariants for concurrent deposit and withdrawal orderings
+
+<!-- handsoff-issue-720 -->
+- #720: contracts: implement asset-specific settlement precision metadata
