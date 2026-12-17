@@ -257,3 +257,6 @@ This project is licensed under the ISC License. See the `LICENSE` file for detai
 
 <!-- handsoff-issue-708 -->
 - #708: contracts: define atomic cross-contract loan origination preconditions
+
+<!-- handsoff-issue-712 -->
+- #712: contracts: add deterministic reconciliation views for pool liabilities
