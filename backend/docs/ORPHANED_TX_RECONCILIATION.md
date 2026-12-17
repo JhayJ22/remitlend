@@ -219,59 +219,76 @@ Manually resolves a reconciliation record (operator decision). Requires a minimu
 
 The reconciler runs as an in-process background scheduler, registered alongside the existing cross-contract reconciler and score reconciliation service.
 
-**Start:** called in `src/index.ts` after the HTTP server binds, via `startOrphanedTxReconciler()`.
-
-**Stop:** called in the graceful shutdown sequence via `stopOrphanedTxReconciler()`. The scheduler uses `interval.unref()` so it does not keep the process alive.
-
-**Concurrency:** an `inFlight` boolean prevents concurrent runs. If a tick is still executing when the next interval fires, the second tick is skipped.
-
-**RPC failure handling:** a failed RPC call for a single row increments `check_attempts` and sets `rpc_error_detail` without changing `state`, then continues to the next row. The row is retried on the next scheduler tick.
+**Start:** called in `src/index.ts` after the HTTP server binds
 
 ---
 
-## Operational runbook
+## Ledger-checkpointed interest accrual (Issue #960)
 
-### Identifying orphaned transactions
+Interest accrual is posted against **ledger checkpoints**, not wall-clock worker time, so restarts, delayed jobs, and retries cannot skip or double-accrue a period.
+
+### Checkpoint table: `loan_accrual_checkpoints`
 
 ```sql
-SELECT id, tx_hash, submitted_at, state
-FROM transaction_submissions
-WHERE reconciliation_state = 'orphaned'
-ORDER BY submitted_at ASC;
+id                  bigserial PRIMARY KEY
+loan_id             integer NOT NULL REFERENCES loans ON DELETE RESTRICT
+policy_version      varchar(32) NOT NULL
+last_ledger_sequence bigint NOT NULL
+last_ledger_timestamp timestamptz NOT NULL
+rate_bps            integer NOT NULL
+schedule_version    integer NOT NULL
+accrued_amount      numeric(38, 18) NOT NULL DEFAULT 0
+created_at          timestamptz NOT NULL DEFAULT NOW()
+updated_at          timestamptz NOT NULL DEFAULT NOW()
+UNIQUE (loan_id, policy_version)
 ```
 
-Or via API:
-```bash
-curl -H "x-api-key: $INTERNAL_API_KEY" \
-  "https://api.example.com/api/v1/admin/transactions/reconciliation?state=orphaned"
+### Accrual postings: `loan_accrual_postings`
+
+```sql
+id                  bigserial PRIMARY KEY
+loan_id             integer NOT NULL REFERENCES loans ON DELETE RESTRICT
+policy_version      varchar(32) NOT NULL
+from_ledger_sequence bigint NOT NULL
+from_ledger_timestamp timestamptz NOT NULL
+to_ledger_sequence  bigint NOT NULL
+to_ledger_timestamp timestamptz NOT NULL
+rate_bps            integer NOT NULL
+schedule_version    integer NOT NULL
+amount              numeric(38, 18) NOT NULL
+rounding_policy     varchar(16) NOT NULL DEFAULT 'HALF_UP'
+created_at          timestamptz NOT NULL DEFAULT NOW()
+UNIQUE (loan_id, policy_version, from_ledger_sequence, to_ledger_sequence)
 ```
 
-### Approving a resubmission
+### Invariants
 
-1. The original submitter re-signs the transaction and obtains a new `tx_hash`.
-2. Call `POST /api/v1/transactions/:originalTxHash/resubmit` with `{ "newTxHash": "..." }`.
-3. The endpoint records `state = resubmitted` and returns the updated record.
-4. The submitter then submits the new signed transaction to the Soroban RPC directly.
+| Invariant | Enforcement |
+|---|---|
+| One checkpoint per loan + policy version | `UNIQUE (loan_id, policy_version)` |
+| Retry creates no duplicate posting | `UNIQUE (loan_id, policy_version, from_ledger_sequence, to_ledger_sequence)` + `ON CONFLICT DO NOTHING` |
+| Gaps are surfaced, never skipped | Accrual refuses to advance when `from_ledger_sequence != checkpoint.last_ledger_sequence`; gap is reported |
+| Rate changes apply only at declared boundary | Rate is pinned per interval from the schedule version effective at `from_ledger_timestamp`; already-posted intervals are immutable |
+| Exact money arithmetic | Integer/decimal-safe helpers with explicit `HALF_UP` rounding policy |
+| Calculation separated from persistence | Pure accrual calculator produces intervals; a separate writer persists postings and advances the checkpoint atomically |
 
-### Manually resolving a stale record
+### Reconciliation query for detected gaps
 
-Use `POST /api/v1/admin/transactions/reconciliation/:id/resolve` with a detailed `resolutionNote` explaining the outcome (e.g. "confirmed via block explorer that tx never landed; original intent cancelled by user").
+```sql
+SELECT c.loan_id,
+       c.policy_version,
+       c.last_ledger_sequence AS checkpoint_sequence,
+       p.to_ledger_sequence   AS last_posted_sequence,
+       p.to_ledger_sequence - c.last_ledger_sequence AS gap_ledgers
+FROM loan_accrual_checkpoints c
+LEFT JOIN LATERAL (
+  SELECT to_ledger_sequence
+  FROM loan_accrual_postings p
+  WHERE p.loan_id = c.loan_id AND p.policy_version = c.policy_version
+  ORDER BY to_ledger_sequence DESC
+  LIMIT 1
+) p ON TRUE
+WHERE p.to_ledger_sequence IS DISTINCT FROM c.last_ledger_sequence;
+```
 
-### Monitoring
-
-The scheduler records run metrics via `jobMetricsService`. The job name is `orphanedTxReconciler`. Metrics are exposed at `GET /metrics` (requires `admin:indexer` key).
-
-Log markers:
-- `orphaned_tx_reconciler.tx_orphaned` — WARNING level, emitted when a tx is first classified as orphaned
-- `orphaned_tx_reconciler.resubmit_approved` — INFO level
-- `orphaned_tx_reconciler.resolved` — INFO level
-- `orphaned_tx_reconciler.run.complete` — INFO level, emitted after each scheduler tick
-
----
-
-## Compatibility
-
-- No existing API responses change. New endpoints are additive.
-- `transaction_submissions.status` gains new values: `orphaned`. Existing consumers treating unrecognised statuses as "pending" will continue to work correctly.
-- The new columns (`reconciliation_state`, `first_checked_at`, `last_checked_at`) are nullable with no default for pre-existing rows, so old application versions tolerate the new schema without code changes (expand-compatible).
-- The `orphaned_tx_reconciliation` table uses `ON DELETE RESTRICT` on the FK to `transaction_submissions` to prevent silent data loss.
+Any row returned indicates a checkpoint that has not been advanced to the last posted interval (or a posting that exists beyond the checkpoint), which must be investigated before further accrual is allowed.
