@@ -67,6 +67,90 @@ fresh idempotency key must be submitted.
 
 ---
 
+## Payment Returns and Disputes (Issue #961)
+
+A settled payment can later be returned, rejected, or disputed. The original
+payment status and its journal postings are **never overwritten or deleted**;
+instead, exceptions are modelled as explicit states plus append-only
+compensating financial entries linked to the original payment.
+
+### Exception states
+
+```
+settled ──provider_notice──► return_pending ──post_compensation──► returned
+settled ──provider_notice──► dispute_open ──operator_decision──► dispute_resolved
+return_pending / dispute_open ──conflicting_notice──► review_required
+review_required ──operator_decision──► returned | dispute_resolved | rejected
+```
+
+- `return_pending` / `dispute_open` — an exception has been recorded from a
+  provider or chain notice; balances are unchanged until compensation posts.
+- `returned` / `dispute_resolved` — a compensating posting has been applied
+  against the original journal batch.
+- `review_required` — conflicting or out-of-order notices were received; the
+  exception is frozen and **no balances are mutated** until an operator
+  resolves it.
+- `rejected` — the notice was determined to be invalid; no compensation posts.
+
+### Evidence model
+
+Each return/dispute record stores, and keeps distinct:
+
+| Field | Meaning |
+|---|---|
+| `source` | Where the notice originated (`provider`, `chain`, `operator`). |
+| `evidence_reference` | Provider notice ID, chain tx hash, or ticket reference. |
+| `reason_code` | Bounded enum describing the exception cause. |
+| `actor` | Operator or system identity that recorded the transition. |
+| `created_at` / `updated_at` | Timestamps for every transition. |
+
+Provider evidence, chain evidence, and operator decisions are stored as
+separate fields so they can be compared rather than merged.
+
+### Compensating postings
+
+- Every compensating posting references the **original journal batch** it
+  reverses.
+- The reversible amount is tracked per original batch; a posting **cannot
+  exceed the remaining reversible amount** (partial returns are supported and
+  accumulate until the batch is fully reversed).
+- Postings are append-only; the original batch rows are left intact so
+  balances remain explainable.
+
+### Idempotency and conflicts
+
+- Duplicate provider notices (same `source` + `evidence_reference`) are
+  **idempotent**: the existing exception record is returned and no new posting
+  is created.
+- Conflicting notices (e.g. a return after a dispute, or mismatched amounts)
+  move the exception to `review_required` and **do not mutate balances**.
+- Out-of-order notices are held in `review_required` until an operator
+  decision reconciles them.
+
+### Operator actions
+
+| Action | Effect |
+|---|---|
+| `payment_exception_review` | Inspect the exception, its evidence, and remaining reversible amount. |
+| `payment_exception_resolve` | Record an operator decision (`returned`, `dispute_resolved`, or `rejected`) with reason code and approval reference. |
+| `payment_exception_compensate` | Post a compensating entry against the original journal batch, bounded by the remaining reversible amount. |
+
+Unauthorised resolution attempts (missing `admin:recovery` scope, invalid
+signature, or missing approval reference) are rejected before any write. If the
+journal write fails, the compensating posting is rolled back and the exception
+remains in its prior state so recovery can be retried safely.
+
+### Views
+
+Borrower and lender views report three distinct figures per payment:
+
+- **original** — the settled amount from the original journal batch.
+- **reversed** — the sum of compensating postings applied so far.
+- **unresolved** — amounts tied to exceptions still in `return_pending`,
+  `dispute_open`, or `review_required`.
+
+---
+
 ## API Endpoints
 
 All endpoints require `Authorization: Bearer <jwt>` (admin role) **and**
@@ -203,19 +287,4 @@ endpoints (actor, method+path, sanitized body, IP, HTTP status).
    re-executing the action. The `idempotency_key` UNIQUE constraint on the table
    provides a database-level second line of defence.
 5. The claim transition (`pending → executing`) is a single conditional UPDATE.
-   Concurrent or replayed executions cannot both proceed.
-
----
-
-## Migration
-
-`backend/migrations/1809000000000_operator-recovery-actions.js`
-
-Run with the standard migration command:
-
-```bash
-npm run db:migrate
-```
-
-The migration creates `operator_recovery_actions` and the immutability trigger.
-It is fully reversible via `down`.
+   Concurrent or replayed executions cannot both claim the same action.

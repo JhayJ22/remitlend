@@ -2,6 +2,63 @@
 
 This directory contains the backend services for the project.
 
+## Transactional outbox for domain-event delivery
+
+Domain mutations that must notify external consumers persist an **outbox record in the
+same database transaction** as the mutation itself. The mutation and the outbox insert
+commit or roll back together, so an event can never be published for state that rolled
+back, and a committed mutation can never lose its event to a process crash between
+commit and publish.
+
+### Delivery semantics
+
+- Dispatch is **at-least-once**. Each outbox record carries a stable `event_id`
+  (generated at insert time) that is reused on every delivery attempt, so consumers can
+  deduplicate safely on `event_id`.
+- A background dispatcher polls pending records and publishes them asynchronously to
+  the existing event/webhook paths. It reuses the existing retry/backoff, webhook
+  signature, and dead-letter conventions rather than introducing a parallel delivery
+  system.
+- Records are marked `dispatched` only after the downstream path acknowledges the
+  publish. A crash after commit and before publish simply leaves the record pending and
+  it is retried on the next poll.
+
+### States, retries, and terminal failure
+
+An outbox record moves through:
+
+- `pending` — persisted with the domain mutation, awaiting dispatch.
+- `dispatched` — acknowledged by the downstream event/webhook path.
+- `dead_letter` — terminal failure after the configured retry limit is exhausted.
+
+Retry limits follow the existing delivery retry policy. Transient provider failures are
+retried with backoff; permanent failures (e.g. rejected payload, 4xx from the provider)
+are moved to `dead_letter` immediately. `dead_letter` is terminal and requires operator
+intervention; records are never silently dropped.
+
+### Payload versioning and redaction
+
+Each record stores a `payload_version` alongside the payload so consumers can handle
+schema evolution. Sensitive fields are excluded or redacted before the record is
+persisted, using the same redaction profile as the existing event/webhook payloads.
+
+### Retention and operator visibility
+
+Dispatched records are retained for the configured retention window and then pruned;
+`dead_letter` records are retained until an operator resolves them. Operators can
+inspect pending and dead-letter records and their attempt counts, and can requeue a
+dead-letter record after fixing the underlying cause.
+
+### Verification and recovery
+
+Operational verification covers: a crash injected after commit and before publish
+(record remains pending and is delivered on retry), duplicate delivery (same
+`event_id`, consumer deduplicates), transient and permanent provider failures (retry
+vs. dead-letter), and database rollback (no outbox record is left behind). Metrics to
+watch are outbox backlog size, oldest pending age, dispatch attempt count, and
+dead-letter count. Recovery steps: inspect dead-letter records, fix the downstream
+cause, and requeue; pending records recover automatically on the next dispatcher poll.
+
 ## Analytics: Historical Contract-State Snapshots
 
 For audit queries, the analytics service persists **bounded, immutable contract-state
@@ -165,86 +222,6 @@ behind the scopes above. No stored financial schema changes.
 ## Clock skew and authoritative timestamps
 
 Each workflow has exactly one authoritative timestamp source. Services must not
-derive financial validity from local clocks.
-
-| Workflow | Authoritative timestamp |
-| --- | --- |
-| Quote validity | `quotes.created_at` (database clock) |
-| Nonce / replay window | `nonces.issued_at` (database clock) |
-| Authorization expiry | `authorizations.expires_at` (database clock) |
-| Settlement | `settlements.settled_at` (ledger clock) |
-| Provider callbacks | Provider-signed timestamp, cross-checked against database clock |
-
-Clock drift is measured per service and per provider and exported as the
-`slo.clock.drift.seconds` metric. Thresholds:
-
-- Warn at 250 ms drift; page the owning team at 1 s drift.
-- A service whose drift exceeds the threshold is marked `degraded` and its
-  quote/nonce/authorization writes are rejected with `503` rather than accepted
-  with a skewed timestamp.
-- Skew must never extend validity: expiry checks use the authoritative
-  timestamp, so a fast local clock cannot extend a quote, nonce, or
-  authorization. This is covered by `npm run test:clock-skew`.
-
-## Financial workflow coverage map
-
-`quality/coverage-map.yaml` maps each critical journey (borrower, lender,
-remittance, settlement, recovery) to the contract, backend, frontend, and e2e
-tests that must exist. CI runs:
-
-```bash
-npm run quality:coverage:check   # fails if a mapped financial path lost evidence
-```
-
-The check fails when a journey listed in the map has no test in a required
-layer, or when a changed financial path (matched by the map's path globs) has no
-corresponding test change. Add the test and update the map in the same pull
-request.
-
-## Reproducible validation evidence
-
-For changes touching any of the above, attach the following to the PR:
-
-```bash
-npm run ops:alerts:validate
-npm run ops:drill -- --alert-id <alert_id> --dry-run
-npm run test:clock-skew
-npm run quality:coverage:check
-npm test
-```
-
-Paste the command output (or the CI job link) into the PR description. The
-commands are deterministic and require no network access or external services.
-- the stated purpose is missing or empty;
-- the dataset selection is empty or not a subset of the minimal dataset allowlist;
-- the expiry is missing, in the past, or beyond the bounded maximum lifetime;
-- the designated approver is missing or is the same principal as the requester.
-
-### Authorization / consent
-
-Only principals holding the approver role may approve or deny a request, and the
-approver must be the designated approver on the request. Only the grantor role (or the
-system, on approval) may grant. A requester can never approve or grant their own
-request. Revocation requires the grantor role or the original approver.
-
-### Audit logging
-
-Every grant and revocation writes an immutable audit record capturing the actor, the
-timestamp, the reason, and the dataset scope. Expiry-driven removals are logged the same
-way with the system as actor. Audit records are append-only and are never mutated or
-deleted.
-
-### Failure behavior
-
-State transitions are transactional: the request state change and its audit record are
-persisted together, or nothing is written. Invalid or stale actions (wrong state, wrong
-actor, expired request) are rejected without partial financial or permission side
-effects. Automatic expiry removal is idempotent — replaying it for an already-expired
-grant is a no-op.
-
-### Persistence and compatibility
-
-Access requests, grants, and audit records are stored in additive tables; existing
-event and indexer records are unchanged. Consumers that do not read access requests are
-unaffected. Any future change to the stored request/grant/audit schema must be
-documented here with its migration implications before rollout.
+derive ordering from local clocks; use the persisted server timestamp recorded with
+the domain mutation (and, for outbox records, the insert timestamp) as the source of
+truth.

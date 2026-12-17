@@ -1,6 +1,7 @@
 # Orphaned Transaction Reconciliation
 
 > **Issue #858** — Durable reconciliation for orphaned transaction submissions.
+> **Issue #962** — Traceable reconciliation report across journal and chain events.
 
 ## Problem
 
@@ -17,6 +18,57 @@ Without explicit reconciliation, the system faces two risks:
 2. **Double-execution** — the transaction is resubmitted without checking whether the original already landed, triggering duplicate financial operations on-chain.
 
 This feature eliminates both risks by tracking orphaned intents in a durable state machine, distinguishing *not-found* from *delayed finality*, and blocking resubmission until the finality window has elapsed.
+
+---
+
+## Reconciliation report (Issue #962)
+
+Operators also need a deterministic, read-only way to compare financial journal postings against finalized chain events without editing either source to force agreement. The reconciliation report is a **read-only run** over a bounded network, contract, and ledger range.
+
+### What every run captures
+
+Each run persists an evidence record containing:
+
+| Field | Description |
+|---|---|
+| `network` | Network identifier the run was scoped to |
+| `contractIds` | Contract IDs included in the comparison |
+| `ledgerRange` | Bounded `[startLedger, endLedger]` range |
+| `decoderVersion` | Version of the event decoder used to interpret chain events |
+| `startedAt` / `finishedAt` | Run start and end timestamps |
+| `inputDigest` | Deterministic digest of the compared input rows (journal + chain events) |
+
+### Findings
+
+Findings are classified and always link back to the source records:
+
+- **missing** — journal posting has no matching finalized chain event (or vice versa)
+- **duplicate** — more than one chain event matches a single journal operation
+- **mismatched-amount** — matched pair differs in amount or asset
+- **delayed-finality** — event exists but finality was not yet reached at run time
+
+Every finding references the **journal operation ID** and the **chain event ID** (when present) so operators can trace it back to both sources.
+
+### Determinism
+
+Rerunning the same inputs (same network, contracts, ledger range, decoder version, and unchanged source rows) yields the **same findings and the same `inputDigest`**. Findings are ordered deterministically so reports can be diffed across runs.
+
+### No auto-correction
+
+The report **never mutates balances or journal entries**. Authorized resolution of a finding is a separate, audited workflow; the report only records evidence.
+
+### Bounded, resumable batches
+
+Large ledger ranges are processed in bounded batches. Each batch records a checkpoint so an interrupted run can be resumed from the last completed batch without reprocessing earlier ranges. Incomplete checkpoints are surfaced as findings rather than silently skipped.
+
+### Safe operator interpretation
+
+- Treat the report as **evidence**, not as an instruction to edit balances.
+- A `missing` or `mismatched-amount` finding indicates a discrepancy to investigate; confirm against the chain before taking any corrective action.
+- `delayed-finality` findings are expected during normal finality windows and should be re-checked on a later run before escalation.
+- `duplicate` findings may indicate a retried submission; cross-reference the orphaned transaction reconciliation state above.
+- Compare `inputDigest` values between runs to confirm the same inputs were evaluated before diffing findings.
+- Never resolve a finding by editing either source directly; use the separate audited resolution workflow.
 
 ---
 
@@ -67,6 +119,7 @@ confirmed  failed_on_chain  finality_pending  orphaned
 | Idempotent detection | `ON CONFLICT (submission_id) DO NOTHING` in the INSERT |
 | One reconciliation row per submission | `UNIQUE (submission_id)` DB constraint |
 | RPC failure does not stall all rows | Each row is processed independently; errors are counted and the loop continues |
+| Reconciliation report is read-only | The report run never writes to journal or chain sources; resolution is a separate audited workflow |
 
 ---
 
@@ -219,59 +272,4 @@ Manually resolves a reconciliation record (operator decision). Requires a minimu
 
 The reconciler runs as an in-process background scheduler, registered alongside the existing cross-contract reconciler and score reconciliation service.
 
-**Start:** called in `src/index.ts` after the HTTP server binds, via `startOrphanedTxReconciler()`.
-
-**Stop:** called in the graceful shutdown sequence via `stopOrphanedTxReconciler()`. The scheduler uses `interval.unref()` so it does not keep the process alive.
-
-**Concurrency:** an `inFlight` boolean prevents concurrent runs. If a tick is still executing when the next interval fires, the second tick is skipped.
-
-**RPC failure handling:** a failed RPC call for a single row increments `check_attempts` and sets `rpc_error_detail` without changing `state`, then continues to the next row. The row is retried on the next scheduler tick.
-
----
-
-## Operational runbook
-
-### Identifying orphaned transactions
-
-```sql
-SELECT id, tx_hash, submitted_at, state
-FROM transaction_submissions
-WHERE reconciliation_state = 'orphaned'
-ORDER BY submitted_at ASC;
-```
-
-Or via API:
-```bash
-curl -H "x-api-key: $INTERNAL_API_KEY" \
-  "https://api.example.com/api/v1/admin/transactions/reconciliation?state=orphaned"
-```
-
-### Approving a resubmission
-
-1. The original submitter re-signs the transaction and obtains a new `tx_hash`.
-2. Call `POST /api/v1/transactions/:originalTxHash/resubmit` with `{ "newTxHash": "..." }`.
-3. The endpoint records `state = resubmitted` and returns the updated record.
-4. The submitter then submits the new signed transaction to the Soroban RPC directly.
-
-### Manually resolving a stale record
-
-Use `POST /api/v1/admin/transactions/reconciliation/:id/resolve` with a detailed `resolutionNote` explaining the outcome (e.g. "confirmed via block explorer that tx never landed; original intent cancelled by user").
-
-### Monitoring
-
-The scheduler records run metrics via `jobMetricsService`. The job name is `orphanedTxReconciler`. Metrics are exposed at `GET /metrics` (requires `admin:indexer` key).
-
-Log markers:
-- `orphaned_tx_reconciler.tx_orphaned` — WARNING level, emitted when a tx is first classified as orphaned
-- `orphaned_tx_reconciler.resubmit_approved` — INFO level
-- `orphaned_tx_reconciler.resolved` — INFO level
-- `orphaned_tx_reconciler.run.complete` — INFO level, emitted after each scheduler tick
-
----
-
-## Compatibility
-
-- No existing API responses change. New endpoints are additive.
-- `transaction_submissions.status` gains new values: `orphaned`. Existing consumers treating unrecognised statuses as "pending" will continue to work correctly.
-- The new columns (`reconciliation_state`, `first_checked_at`, `last_checked_at`) are nullable with no default for pre-existing rows, so old application versions tolerate the new schema without code changes (expand-compatible).
-- The `orphaned_tx_reconciliation` table uses `ON DELETE RESTRICT` on the FK to `transaction_submissions` to prevent silent data loss.
+**Start:** called in `src/index.ts` after the HTTP server binds
