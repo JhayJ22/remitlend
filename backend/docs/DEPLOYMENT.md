@@ -33,3 +33,51 @@ line as well, allowing correlation across services.
 
 Logs can be correlated in production by filtering on `requestId` (single request) or
 `traceId` (cross-service trace).
+
+## Versioned Job Payloads
+
+Background jobs are persisted with an explicit envelope so that queued work survives
+rolling deployments and rollbacks without being misread:
+
+| Field          | Type   | Description                                                                 |
+|----------------|--------|-----------------------------------------------------------------------------|
+| `id`           | string | Stable job ID, assigned once by the producer and never regenerated.         |
+| `type`         | string | Job type (e.g. `payout.execute`).                                            |
+| `schemaVersion`| number | Payload schema version the producer wrote.                                   |
+| `payload`      | object | Job-specific data, validated against the schema for `schemaVersion`.         |
+
+### Compatibility rules
+
+- **Additive changes only** within a schema version: new optional fields may be added;
+existing fields must not be removed, renamed, or change meaning.
+- **Breaking changes** require bumping `schemaVersion` and adding a migration from the
+previous version.
+- Workers accept a documented **overlap window** of schema versions (current and the
+previous version) so producers and consumers can be deployed in either order during a
+rolling deploy or rollback.
+- Payloads are decoded through a validated decoder at the job boundary. Malformed payloads
+are never silently discarded or reinterpreted.
+
+### Unsupported versions and quarantine
+
+When a worker encounters a payload it cannot decode or migrate, the job is moved to the
+**quarantine** state with an actionable diagnostic (job ID, type, `schemaVersion`, and the
+validation error). Quarantined jobs are retained for inspection and replay rather than
+dropped.
+
+### Financial jobs
+
+Financial jobs (e.g. payouts) are idempotent: re-processing the same stable job ID is a
+no-op once the job has reached a terminal state. Terminal failure and replay state are
+exposed so operators can distinguish completed, failed, and re-driven jobs.
+
+### Operator runbook
+
+1. **Inspect quarantined jobs** — filter jobs by `state = quarantine` and read the stored
+diagnostic to identify the `type`, `schemaVersion`, and validation error.
+2. **Resolve** — deploy a worker that supports the payload version, or apply the
+registered migration for that version.
+3. **Re-drive** — replay quarantined jobs by their stable job ID; idempotency guarantees
+financial jobs are not double-applied.
+4. **Verify** — confirm the job reaches a terminal state and that no jobs remain in
+quarantine for the affected type/version.
