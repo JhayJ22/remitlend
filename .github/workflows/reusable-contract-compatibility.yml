@@ -4,6 +4,9 @@
 #              versioned fixtures (function names, arg order/types,
 #              return shape, events, error codes) against the declared
 #              compatibility baseline. Deterministic; no mainnet creds.
+# Issue #719 – Publish a versioned OpenAPI client package for TypeScript
+#              consumers and fail when generated artifacts drift from the
+#              canonical OpenAPI document / backend routes.
 #
 # Validates that the env-var contract IDs are well-formed, present in
 # docs/deployed-contracts.md, that the configured RPC is reachable, and that
@@ -93,3 +96,31 @@ jobs:
           COMPAT_BASELINE_DIR: contracts/compatibility
           COMPAT_ARTIFACTS_DIR: contracts/compatibility/current
           COMPAT_REQUIRE_VERSION_BUMP: "true"
+
+  openapi-client-compatibility:
+    name: OpenAPI client package compatibility (generated artifact drift)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use Node.js 20
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - name: Verify generated OpenAPI client matches canonical spec
+        # Deterministic, offline check: regenerates the typed TypeScript
+        # client from the canonical OpenAPI document and fails when the
+        # committed package artifacts drift from backend routes, schemas,
+        # error shapes, or the declared package version.
+        run: node scripts/check-openapi-client-compat.mjs
+        env:
+          OPENAPI_SPEC_PATH: docs/openapi.yaml
+          OPENAPI_CLIENT_DIR: packages/openapi-client
+          OPENAPI_CLIENT_REQUIRE_VERSION_BUMP: "true"
+      - name: Run OpenAPI client compatibility tests
+        # Covers success, boundary, retry/idempotency, access-control, and
+        # dependency-failure cases against the generated client so runtime
+        # and error-shape contracts stay consistent with the backend.
+        run: node --test packages/openapi-client/test
+        env:
+          OPENAPI_SPEC_PATH: docs/openapi.yaml
+          OPENAPI_CLIENT_DIR: packages/openapi-client
