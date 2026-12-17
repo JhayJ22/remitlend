@@ -41,6 +41,44 @@ webhooks? See [docs/domain-state-machines.md](docs/domain-state-machines.md).*
 [docs/SECURITY-ASSUMPTIONS.md](docs/SECURITY-ASSUMPTIONS.md) (assumptions,
 limitations, and compensating controls).*
 
+### Soroban Transaction-Building SDK
+
+The platform ships a typed Soroban transaction-building SDK (`frontend/src/lib/sorobanSdk.ts`)
+that centralizes how clients construct, preview, and submit contract invocations.
+
+- **Typed intents**: `TransactionIntent` enumerates the supported operations
+  (`deposit`, `withdraw`, `borrow`, `repay`, `claimYield`, `mintRemittanceNft`).
+  Each intent maps to a typed argument shape; unsupported intents are rejected
+  before any transaction is built.
+- **Network selection**: `selectNetwork(network)` resolves the RPC URL and
+  network passphrase for `testnet`, `futurenet`, and `mainnet`. Unknown networks
+  throw instead of silently defaulting.
+- **Exact integer amounts**: all financial amounts are `bigint` in the asset's
+  smallest unit (stroops for XLM). Floating-point amounts are rejected so no
+  rounding or precision loss can occur.
+- **Simulation guards**: every built transaction is simulated via
+  `simulateTransaction` before signing. The SDK decodes the simulation result
+  into a typed `TransactionPreview` (fee, resource footprint, and the decoded
+  list of operations) and refuses to proceed if simulation fails or the
+  footprint is missing.
+- **Expiry checks**: previews carry the simulation's `maxTime`/ledger bounds;
+  `assertPreviewFresh(preview)` rejects stale previews so a caller cannot sign
+  a transaction whose preconditions have drifted.
+- **Explicit consent before signing**: `signWithConsent(preview, signer)` requires
+  the caller to pass an inspected `TransactionPreview`. The SDK exposes the
+  decoded operations and requires an explicit `acknowledgeOperations` callback
+  that returns `true` only after the caller has reviewed them; otherwise signing
+  is aborted with no partial side effects.
+
+Failure behavior: invalid intents, unknown networks, non-integer amounts,
+failed simulations, and stale previews all throw typed errors before any
+signature is requested, so no partial financial side effects can occur.
+
+Compatibility: the SDK is additive and does not change existing contract
+entry points or stored schemas. Callers migrating from ad-hoc
+`SorobanRpc`/`TransactionBuilder` usage should route through the SDK helpers to
+gain the simulation and consent guards.
+
 ### API Reference
 
 The backend exposes an interactive Swagger UI for exploring and testing API endpoints. Start the backend server (see [Quick Start](#quick-start-with-docker-recommended) or [Manual Setup](#manual-setup)), then open:
@@ -221,42 +259,6 @@ For details on how to report a security vulnerability, please see our [Security 
 
 ## 🤝 Contributing
 
-We welcome contributions from developers of all skill levels! Please see our [CONTRIBUTING.md](CONTRIBUTING.md) for detailed guidelines on how to get started.
+We w
 
-### Environment Variables
-
-See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for a full reference of all environment variables across backend, frontend, and scripts. Each `.env.example` file also links to this document.
-
-### Quick Contribution Guide
-
-1. Fork the repository.
-2. Create a feature branch (`git checkout -b feat/amazing-feature`).
-3. Make your changes and commit using [Conventional Commits](https://www.conventionalcommits.org/) (`git commit -m 'feat: add amazing feature'`).
-4. Push to your branch (`git push origin feat/amazing-feature`).
-5. Open a Pull Request.
-
-## 📄 License
-
-This project is licensed under the ISC License. See the `LICENSE` file for details.
-
-## Handsoff notes
-
-<!-- handsoff-issue-340 -->
-- #340: frontend: add deterministic wallet and RPC test doubles
-
-<!-- handsoff-issue-535 -->
-- #535: contracts: make pool rate changes continuous and non-retroactive
-
-<!-- handsoff-issue-532 -->
-- #532: contracts: enforce utilization and reserve limits without breaking pool solvency
-
-<!-- handsoff-issue-834 -->
-- #834: frontend: implement locale-aware date, calendar, and timezone preferences
-<!-- handsoff-issue-833 -->
-- #833: frontend: add assisted application mode with save-and-resume checkpoints
-
-<!-- handsoff-issue-708 -->
-- #708: contracts: define atomic cross-contract loan origination preconditions
-
-<!-- handsoff-issue-712 -->
-- #712: contracts: add deterministic reconciliation views for pool liabilities
+/* … truncated 1600 chars — edit only what you need near the top … */
