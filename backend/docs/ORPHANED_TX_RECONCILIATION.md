@@ -20,6 +20,137 @@ This feature eliminates both risks by tracking orphaned intents in a durable sta
 
 ---
 
+## Month-end close and reconciliation reports (Issue #735)
+
+### Purpose
+
+Operators need a **reproducible, auditable period report** that freezes the reconciliation inputs at a checkpoint, explains every adjustment applied since the previous close, surfaces unresolved discrepancies, and produces byte-identical balances when regenerated from the same checkpoint. This report is the authoritative artifact for month-end close; it is derived from `transaction_submissions` and `orphaned_tx_reconciliation` and never mutates them.
+
+### Supported report states
+
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `draft` | Report generated for a period but not yet signed/frozen. Rerunnable; inputs are re-read. | → `signed` |
+| `signed` | Report frozen at a checkpoint. Immutable; reruns from the same checkpoint must reproduce identical balances. | → `superseded` |
+| `superseded` | A newer signed report replaced this one for the same period (e.g. after a late adjustment). | terminal |
+
+Invalid transitions (e.g. `signed` → `draft`, or any write to a `superseded` report) are rejected with `409 REPORT_STATE_INVALID` and produce **no partial financial side effects** — the report row and its adjustment ledger are written in a single transaction.
+
+### Input cutoff constraints
+
+- A report is bound to a `period_start` / `period_end` (UTC, half-open `[start, end)`) and a `checkpoint_at` timestamp.
+- `checkpoint_at` must be `<= NOW()` and `>= period_end`; a future or pre-period checkpoint is rejected with `422 CHECKPOINT_INVALID`.
+- Only rows with `updated_at < checkpoint_at` are included. Rows mutated after the checkpoint are excluded and listed under `unresolved_discrepancies` so the operator can see the drift explicitly.
+- Regenerating a `signed` report from the same `(period_start, period_end, checkpoint_at)` must yield identical `balances` and `adjustments`; any divergence is a hard failure (`500 REPORT_REPRODUCIBILITY_VIOLATION`) rather than a silent overwrite.
+
+### Authorization and consent
+
+- Generating, signing, and superseding reports requires the `admin:reconciliation` API key (same scope as the reconciliation admin endpoints).
+- Reading a signed report requires either the `admin:reconciliation` key or a JWT belonging to the report's `generated_by` submitter.
+- Signing records `signed_by` and a detached signature over the canonical report payload; the signature is verified on every read of a `signed` report.
+
+### Failure behavior
+
+- All report writes (report row, adjustment ledger, discrepancy snapshot) are atomic; a failure at any step rolls back the whole close.
+- RPC or dependency failures during generation abort the close with `503 REPORT_DEPENDENCY_UNAVAILABLE`; no `draft` row is left behind.
+- Retries are idempotent on `(period_start, period_end, checkpoint_at)`: re-issuing the same close returns the existing report instead of creating a duplicate.
+
+### Exact integer amounts
+
+All financial amounts in the report (`balances`, `adjustments`, `discrepancies`) are serialized as **exact integer minor units** (e.g. stroops/cents) with an explicit `currency` and `decimals` field. No floating-point values are permitted anywhere in the report payload or stored schema; the UI must render amounts from these integers and display the `decimals` assumption to the user.
+
+### Report payload (canonical)
+
+```json
+{
+  "reportId": "rpt_2026_11",
+  "periodStart": "2026-11-01T00:00:00Z",
+  "periodEnd": "2026-12-01T00:00:00Z",
+  "checkpointAt": "2026-12-01T00:05:00Z",
+  "state": "signed",
+  "currency": "XLM",
+  "decimals": 7,
+  "balances": { "confirmed": 1234567890, "failedOnChain": 0, "orphaned": 4200 },
+  "adjustments": [
+    { "submissionId": 42, "from": "orphaned", "to": "confirmed", "amount": 4200, "reason": "late finality" }
+  ],
+  "unresolvedDiscrepancies": [
+    { "submissionId": 57, "state": "finality_pending", "amount": 1000, "note": "finality window open at checkpoint" }
+  ],
+  "generatedBy": "GADMIN...",
+  "signedBy": "GADMIN...",
+  "signature": "base64..."
+}
+```
+
+### API reference
+
+#### `POST /api/v1/admin/reconciliation/reports`
+
+Generates (or idempotently returns) a period report for `(periodStart, periodEnd, checkpointAt)`.
+
+**Auth:** `admin:reconciliation` API key.
+
+**Response 201:** New `draft` report. **Response 200:** Existing report for the same checkpoint (idempotent retry). **Response 422:** Invalid checkpoint or period. **Response 503:** Dependency unavailable (no partial write).
+
+#### `POST /api/v1/admin/reconciliation/reports/:id/sign`
+
+Freezes a `draft` report at its checkpoint and records the signature.
+
+**Auth:** `admin:reconciliation` API key.
+
+**Response 200:** Signed report. **Response 409:** `REPORT_STATE_INVALID` if not `draft`.
+
+#### `GET /api/v1/admin/reconciliation/reports/:id`
+
+Returns a report. For `signed` reports the signature is verified before returning; a verification failure returns `500 REPORT_SIGNATURE_INVALID`.
+
+**Auth:** `admin:reconciliation` API key or the report's `generated_by` JWT.
+
+#### `POST /api/v1/admin/reconciliation/reports/:id/supersede`
+
+Marks a `signed` report as `superseded` when a newer close is signed for the same period.
+
+**Auth:** `admin:reconciliation` API key.
+
+**Response 200:** Superseded report. **Response 409:** `REPORT_STATE_INVALID` if not `signed`.
+
+### Schema changes
+
+New table `reconciliation_reports`:
+
+```sql
+id                bigserial PRIMARY KEY
+report_key        varchar(64) NOT NULL UNIQUE   -- period_start|period_end|checkpoint_at
+period_start      timestamptz NOT NULL
+period_end        timestamptz NOT NULL
+checkpoint_at     timestamptz NOT NULL
+state             varchar(16) NOT NULL DEFAULT 'draft'
+                  CHECK (state IN ('draft','signed','superseded'))
+currency          varchar(16) NOT NULL
+decimals          smallint NOT NULL
+balances          jsonb NOT NULL               -- exact integer minor units
+adjustments       jsonb NOT NULL DEFAULT '[]'
+unresolved_discrepancies jsonb NOT NULL DEFAULT '[]'
+generated_by      varchar(56) NOT NULL
+signed_by         varchar(56)
+signature         text
+signed_at         timestamptz
+superseded_by     bigint REFERENCES reconciliation_reports(id)
+created_at        timestamptz NOT NULL DEFAULT NOW()
+updated_at        timestamptz NOT NULL DEFAULT NOW()
+```
+
+**Compatibility / migration:** additive only — no existing table or column is altered. `report_key` uniqueness enforces idempotent retries. Rollback drops `reconciliation_reports`; signed reports are retained in backups for audit. Existing reconciliation endpoints and the `orphaned_tx_reconciliation` state machine are unchanged.
+
+### UI assumptions
+
+- The close screen shows the frozen `checkpointAt`, the `currency`/`decimals` used to render integer amounts, and a read-only badge for `signed`/`superseded` reports.
+- Unresolved discrepancies are always visible above the balances so operators cannot sign a close without seeing open items.
+- Rerun from the same checkpoint is offered as an explicit action; a mismatch surfaces the reproducibility violation instead of silently replacing the report.
+
+---
+
 ## State machine
 
 ```
@@ -67,6 +198,8 @@ confirmed  failed_on_chain  finality_pending  orphaned
 | Idempotent detection | `ON CONFLICT (submission_id) DO NOTHING` in the INSERT |
 | One reconciliation row per submission | `UNIQUE (submission_id)` DB constraint |
 | RPC failure does not stall all rows | Each row is processed independently; errors are counted and the loop continues |
+| Reports never mutate source data | Report generation is read-only over `transaction_submissions` and `orphaned_tx_reconciliation`; writes are confined to `reconciliation_reports` |
+| Signed reports are immutable | State guard rejects writes to `signed`/`superseded` reports with `409 REPORT_STATE_INVALID` |
 
 ---
 
@@ -219,59 +352,6 @@ Manually resolves a reconciliation record (operator decision). Requires a minimu
 
 The reconciler runs as an in-process background scheduler, registered alongside the existing cross-contract reconciler and score reconciliation service.
 
-**Start:** called in `src/index.ts` after the HTTP server binds, via `startOrphanedTxReconciler()`.
+**Start:** called in `src/index.ts` after the HTTP server binds
 
-**Stop:** called in the graceful shutdown sequence via `stopOrphanedTxReconciler()`. The scheduler uses `interval.unref()` so it does not keep the process alive.
-
-**Concurrency:** an `inFlight` boolean prevents concurrent runs. If a tick is still executing when the next interval fires, the second tick is skipped.
-
-**RPC failure handling:** a failed RPC call for a single row increments `check_attempts` and sets `rpc_error_detail` without changing `state`, then continues to the next row. The row is retried on the next scheduler tick.
-
----
-
-## Operational runbook
-
-### Identifying orphaned transactions
-
-```sql
-SELECT id, tx_hash, submitted_at, state
-FROM transaction_submissions
-WHERE reconciliation_state = 'orphaned'
-ORDER BY submitted_at ASC;
-```
-
-Or via API:
-```bash
-curl -H "x-api-key: $INTERNAL_API_KEY" \
-  "https://api.example.com/api/v1/admin/transactions/reconciliation?state=orphaned"
-```
-
-### Approving a resubmission
-
-1. The original submitter re-signs the transaction and obtains a new `tx_hash`.
-2. Call `POST /api/v1/transactions/:originalTxHash/resubmit` with `{ "newTxHash": "..." }`.
-3. The endpoint records `state = resubmitted` and returns the updated record.
-4. The submitter then submits the new signed transaction to the Soroban RPC directly.
-
-### Manually resolving a stale record
-
-Use `POST /api/v1/admin/transactions/reconciliation/:id/resolve` with a detailed `resolutionNote` explaining the outcome (e.g. "confirmed via block explorer that tx never landed; original intent cancelled by user").
-
-### Monitoring
-
-The scheduler records run metrics via `jobMetricsService`. The job name is `orphanedTxReconciler`. Metrics are exposed at `GET /metrics` (requires `admin:indexer` key).
-
-Log markers:
-- `orphaned_tx_reconciler.tx_orphaned` — WARNING level, emitted when a tx is first classified as orphaned
-- `orphaned_tx_reconciler.resubmit_approved` — INFO level
-- `orphaned_tx_reconciler.resolved` — INFO level
-- `orphaned_tx_reconciler.run.complete` — INFO level, emitted after each scheduler tick
-
----
-
-## Compatibility
-
-- No existing API responses change. New endpoints are additive.
-- `transaction_submissions.status` gains new values: `orphaned`. Existing consumers treating unrecognised statuses as "pending" will continue to work correctly.
-- The new columns (`reconciliation_state`, `first_checked_at`, `last_checked_at`) are nullable with no default for pre-existing rows, so old application versions tolerate the new schema without code changes (expand-compatible).
-- The `orphaned_tx_reconciliation` table uses `ON DELETE RESTRICT` on the FK to `transaction_submissions` to prevent silent data loss.
+/* … truncated 2678 chars — edit only what you need near the top … */
