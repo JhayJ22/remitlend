@@ -2,8 +2,13 @@
 // Lending pool contract for RemitLend.
 use soroban_sdk::token::Client as TokenClient;
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol,
+    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec,
 };
+
+/// Maximum page size enforced across bounded read-only snapshot entry points (#710).
+pub const MAX_SNAPSHOT_PAGE_SIZE: u32 = 50;
+/// Maximum supported token decimal precision for onboarded assets (#709).
+pub const MAX_ASSET_DECIMALS: u32 = 18;
 
 mod events;
 use events::*;
@@ -42,6 +47,118 @@ pub enum PoolError {
     /// A post-operation invariant check failed.  The transaction is atomically
     /// rolled back by the Soroban runtime before any state is committed.
     InvariantViolation = 20,
+    /// Asset lifecycle record does not exist for the requested token (#709).
+    AssetNotFound = 21,
+    /// Asset has already been proposed/onboarded (#709).
+    AssetAlreadyExists = 22,
+    /// Requested asset lifecycle transition is invalid from the current state (#709).
+    InvalidAssetTransition = 23,
+    /// Asset is not currently in the `Enabled` lifecycle state (#709, #714).
+    AssetNotEnabled = 24,
+    /// Asset cannot be retired while open loans, active LP shares, managed assets,
+    /// or pending withdrawals still depend on it (#709, #714).
+    AssetHasOutstandingLiabilities = 25,
+    /// Asset has already reached the terminal `Retired` state (#714).
+    AssetAlreadyRetired = 26,
+    /// Asset configuration failed compatibility bounds (decimals or caps) (#709).
+    InvalidAssetConfig = 27,
+    /// Pagination limit must be in `1..=MAX_SNAPSHOT_PAGE_SIZE` (#710).
+    InvalidPageLimit = 28,
+}
+
+/// Versioned on-chain lifecycle states for pool assets (#709, #714).
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AssetLifecycleState {
+    Proposed = 0,
+    Reviewed = 1,
+    Enabled = 2,
+    /// Wind-down state: new deposits are blocked while withdrawals and repayments stay open.
+    Restricted = 3,
+    /// Terminal disabled state reachable only from `Restricted` with zero liabilities.
+    Retired = 4,
+}
+
+/// Authoritative on-chain asset onboarding and retirement record (#709, #714).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetLifecycleRecord {
+    pub token: Address,
+    pub version: u32,
+    pub state: AssetLifecycleState,
+    pub decimals: u32,
+    pub max_pool_size: i128,
+    pub proposed_at_ledger: u32,
+    pub updated_at_ledger: u32,
+    pub wind_down_since_ledger: u32,
+    pub updated_by: Address,
+    pub reason: Symbol,
+}
+
+/// Immutable read-only audit entry for an asset lifecycle transition (#709).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetTransitionRecord {
+    pub version: u32,
+    pub from_state: AssetLifecycleState,
+    pub to_state: AssetLifecycleState,
+    pub actor: Address,
+    pub ledger: u32,
+    pub reason: Symbol,
+}
+
+/// Bounded paginated response for asset lifecycle history (#709, #710).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetHistoryPage {
+    pub snapshot_ledger: u32,
+    pub token: Address,
+    pub total_entries: u32,
+    pub next_cursor: Option<u32>,
+    pub items: Vec<AssetTransitionRecord>,
+}
+
+/// Preflight view summarizing retirement preconditions for an asset (#714).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetRetirementPreconditions {
+    pub state: AssetLifecycleState,
+    pub total_shares: i128,
+    pub total_managed_assets: i128,
+    pub total_outstanding: i128,
+    pub pending_withdrawals: i128,
+    pub can_retire: bool,
+}
+
+/// Read-only LP position entry for bounded indexer portfolio snapshots (#710).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LenderPositionSnapshot {
+    pub provider: Address,
+    pub shares: i128,
+    pub estimated_assets: i128,
+    pub deposit_ledger: u32,
+}
+
+/// Bounded paginated portfolio snapshot page with deterministic cursor (#710).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolPositionsSnapshotPage {
+    pub snapshot_ledger: u32,
+    pub token: Address,
+    pub total_managed_assets: i128,
+    pub total_shares: i128,
+    pub total_entries: u32,
+    pub next_cursor: Option<u32>,
+    pub items: Vec<LenderPositionSnapshot>,
+}
+
+/// Contract event schema version metadata (#711).
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct EventSchemaMeta {
+    pub major: u32,
+    pub minor: u32,
 }
 
 /// Granular pause flags for pool operations.
@@ -182,6 +299,18 @@ pub enum DataKey {
     YieldDistributionPeriod(Address),
     /// (distributor, token) → cumulative yield distributed by this distributor (current period)
     DistributorCumulativeYield(Address, Address),
+    /// token → current versioned asset lifecycle record (#709, #714)
+    AssetLifecycle(Address),
+    /// token → number of immutable transition history records (#709)
+    AssetHistoryCount(Address),
+    /// (token, index) → immutable lifecycle transition record (#709)
+    AssetHistoryEntry(Address, u32),
+    /// token → append-only indexed depositor count for deterministic pagination (#710)
+    TokenDepositorCount(Address),
+    /// (token, index) → depositor address at stable append-only index (#710)
+    TokenDepositorAt(Address, u32),
+    /// (token, provider) → whether provider has been appended to `TokenDepositorAt` (#710)
+    TokenDepositorIndexed(Address, Address),
 }
 
 #[contracttype]
@@ -969,6 +1098,18 @@ impl LendingPool {
             return Err(PoolError::InvalidAmount);
         }
 
+        // Issue #709 / #714: if an asset is managed by the on-chain onboarding
+        // lifecycle, only `Enabled` assets may accept new deposits.
+        if let Some(lifecycle) = env
+            .storage()
+            .persistent()
+            .get::<_, AssetLifecycleRecord>(&DataKey::AssetLifecycle(token.clone()))
+        {
+            if lifecycle.state != AssetLifecycleState::Enabled {
+                return Err(PoolError::AssetNotEnabled);
+            }
+        }
+
         // MaxPoolSize cap uses tracked principal, not pool balance.
         let max: i128 = env
             .storage()
@@ -1010,6 +1151,21 @@ impl LendingPool {
             env.storage()
                 .instance()
                 .set(&DataKey::DepositorCount(token.clone()), &(count + 1));
+        }
+
+        // Issue #710: append provider to stable depositor index once for deterministic
+        // paginated portfolio snapshots.
+        let indexed_key = DataKey::TokenDepositorIndexed(token.clone(), provider.clone());
+        if !env.storage().persistent().has(&indexed_key) {
+            let count_key = DataKey::TokenDepositorCount(token.clone());
+            let idx: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+            let slot_key = DataKey::TokenDepositorAt(token.clone(), idx);
+            env.storage().persistent().set(&slot_key, &provider);
+            Self::bump_persistent_ttl(&env, &slot_key);
+            env.storage().persistent().set(&count_key, &(idx + 1));
+            Self::bump_persistent_ttl(&env, &count_key);
+            env.storage().persistent().set(&indexed_key, &true);
+            Self::bump_persistent_ttl(&env, &indexed_key);
         }
 
         let new_shares = existing_shares
@@ -1738,6 +1894,409 @@ impl LendingPool {
 
     pub fn pool_balance(env: Env, token: Address) -> i128 {
         Self::read_pool_balance(&env, &token)
+    }
+
+    // ── Versioned Asset Onboarding & Hardened Retirement (#709, #714) ───
+
+    fn append_asset_history(
+        env: &Env,
+        token: &Address,
+        version: u32,
+        from_state: AssetLifecycleState,
+        to_state: AssetLifecycleState,
+        actor: &Address,
+        reason: &Symbol,
+    ) {
+        let count_key = DataKey::AssetHistoryCount(token.clone());
+        let idx: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let entry = AssetTransitionRecord {
+            version,
+            from_state,
+            to_state,
+            actor: actor.clone(),
+            ledger: env.ledger().sequence(),
+            reason: reason.clone(),
+        };
+        let entry_key = DataKey::AssetHistoryEntry(token.clone(), idx);
+        env.storage().persistent().set(&entry_key, &entry);
+        Self::bump_persistent_ttl(env, &entry_key);
+        env.storage().persistent().set(&count_key, &(idx + 1));
+        Self::bump_persistent_ttl(env, &count_key);
+        asset_lifecycle_transition(
+            env,
+            token.clone(),
+            version,
+            from_state,
+            to_state,
+            actor.clone(),
+            reason.clone(),
+        );
+    }
+
+    /// Propose a new asset for onboarding (`Proposed` state). Admin-only (#709).
+    pub fn propose_asset(
+        env: Env,
+        token: Address,
+        decimals: u32,
+        max_pool_size: i128,
+        reason: Symbol,
+    ) -> Result<AssetLifecycleRecord, PoolError> {
+        let admin = Self::admin(&env);
+        admin.require_auth();
+        if decimals > MAX_ASSET_DECIMALS || max_pool_size < 0 {
+            return Err(PoolError::InvalidAssetConfig);
+        }
+        let key = DataKey::AssetLifecycle(token.clone());
+        if env.storage().persistent().has(&key) {
+            return Err(PoolError::AssetAlreadyExists);
+        }
+        let now = env.ledger().sequence();
+        let record = AssetLifecycleRecord {
+            token: token.clone(),
+            version: 1,
+            state: AssetLifecycleState::Proposed,
+            decimals,
+            max_pool_size,
+            proposed_at_ledger: now,
+            updated_at_ledger: now,
+            wind_down_since_ledger: 0,
+            updated_by: admin.clone(),
+            reason: reason.clone(),
+        };
+        env.storage().persistent().set(&key, &record);
+        Self::bump_persistent_ttl(&env, &key);
+        Self::append_asset_history(
+            &env,
+            &token,
+            1,
+            AssetLifecycleState::Proposed,
+            AssetLifecycleState::Proposed,
+            &admin,
+            &reason,
+        );
+        Ok(record)
+    }
+
+    /// Mark a `Proposed` asset as `Reviewed` after compatibility validation (#709).
+    pub fn review_asset(
+        env: Env,
+        token: Address,
+        reason: Symbol,
+    ) -> Result<AssetLifecycleRecord, PoolError> {
+        let admin = Self::admin(&env);
+        admin.require_auth();
+        let key = DataKey::AssetLifecycle(token.clone());
+        let mut record: AssetLifecycleRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PoolError::AssetNotFound)?;
+        if record.state != AssetLifecycleState::Proposed {
+            return Err(PoolError::InvalidAssetTransition);
+        }
+        let from = record.state;
+        record.version = record.version.checked_add(1).expect("version overflow");
+        record.state = AssetLifecycleState::Reviewed;
+        record.updated_at_ledger = env.ledger().sequence();
+        record.updated_by = admin.clone();
+        record.reason = reason.clone();
+        env.storage().persistent().set(&key, &record);
+        Self::bump_persistent_ttl(&env, &key);
+        Self::append_asset_history(
+            &env,
+            &token,
+            record.version,
+            from,
+            record.state,
+            &admin,
+            &reason,
+        );
+        Ok(record)
+    }
+
+    /// Enable a `Reviewed` asset (or recover a `Restricted` wind-down asset back to `Enabled`) (#709, #714).
+    pub fn enable_asset(
+        env: Env,
+        token: Address,
+        reason: Symbol,
+    ) -> Result<AssetLifecycleRecord, PoolError> {
+        let admin = Self::admin(&env);
+        admin.require_auth();
+        let key = DataKey::AssetLifecycle(token.clone());
+        let mut record: AssetLifecycleRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PoolError::AssetNotFound)?;
+        if record.state != AssetLifecycleState::Reviewed
+            && record.state != AssetLifecycleState::Restricted
+        {
+            return Err(PoolError::InvalidAssetTransition);
+        }
+        let from = record.state;
+        record.version = record.version.checked_add(1).expect("version overflow");
+        record.state = AssetLifecycleState::Enabled;
+        record.updated_at_ledger = env.ledger().sequence();
+        record.wind_down_since_ledger = 0;
+        record.updated_by = admin.clone();
+        record.reason = reason.clone();
+        env.storage().persistent().set(&key, &record);
+        Self::bump_persistent_ttl(&env, &key);
+        if record.max_pool_size > 0 {
+            env.storage()
+                .instance()
+                .set(&DataKey::MaxPoolSize(token.clone()), &record.max_pool_size);
+        }
+        Self::append_asset_history(
+            &env,
+            &token,
+            record.version,
+            from,
+            record.state,
+            &admin,
+            &reason,
+        );
+        Ok(record)
+    }
+
+    /// Enter recoverable `Restricted` wind-down state: blocks new deposits while
+    /// keeping withdrawals and loan repayments open (#709, #714).
+    pub fn restrict_asset(
+        env: Env,
+        token: Address,
+        reason: Symbol,
+    ) -> Result<AssetLifecycleRecord, PoolError> {
+        let admin = Self::admin(&env);
+        admin.require_auth();
+        let key = DataKey::AssetLifecycle(token.clone());
+        let mut record: AssetLifecycleRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PoolError::AssetNotFound)?;
+        if record.state != AssetLifecycleState::Enabled {
+            return Err(PoolError::InvalidAssetTransition);
+        }
+        let from = record.state;
+        let now = env.ledger().sequence();
+        record.version = record.version.checked_add(1).expect("version overflow");
+        record.state = AssetLifecycleState::Restricted;
+        record.updated_at_ledger = now;
+        record.wind_down_since_ledger = now;
+        record.updated_by = admin.clone();
+        record.reason = reason.clone();
+        env.storage().persistent().set(&key, &record);
+        Self::bump_persistent_ttl(&env, &key);
+        Self::append_asset_history(
+            &env,
+            &token,
+            record.version,
+            from,
+            record.state,
+            &admin,
+            &reason,
+        );
+        Ok(record)
+    }
+
+    /// Preflight check for asset retirement preconditions (#714).
+    pub fn check_asset_retirement_readiness(
+        env: Env,
+        token: Address,
+        pending_withdrawals: i128,
+    ) -> Result<AssetRetirementPreconditions, PoolError> {
+        if pending_withdrawals < 0 {
+            return Err(PoolError::InvalidAmount);
+        }
+        let record: AssetLifecycleRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AssetLifecycle(token.clone()))
+            .ok_or(PoolError::AssetNotFound)?;
+        let total_shares = Self::total_shares(&env, &token);
+        let total_managed_assets = Self::total_managed_assets(&env, &token);
+        let total_outstanding = Self::read_total_outstanding(&env, &token);
+        let can_retire = record.state == AssetLifecycleState::Restricted
+            && total_shares == 0
+            && total_managed_assets == 0
+            && total_outstanding == 0
+            && pending_withdrawals == 0;
+        Ok(AssetRetirementPreconditions {
+            state: record.state,
+            total_shares,
+            total_managed_assets,
+            total_outstanding,
+            pending_withdrawals,
+            can_retire,
+        })
+    }
+
+    /// Retire a `Restricted` asset once all open loans, LP shares, managed liquidity,
+    /// and pending withdrawal claims are zero (#709, #714).
+    pub fn retire_asset(
+        env: Env,
+        token: Address,
+        pending_withdrawals: i128,
+        reason: Symbol,
+    ) -> Result<AssetLifecycleRecord, PoolError> {
+        let admin = Self::admin(&env);
+        admin.require_auth();
+        if pending_withdrawals < 0 {
+            return Err(PoolError::InvalidAmount);
+        }
+        let key = DataKey::AssetLifecycle(token.clone());
+        let mut record: AssetLifecycleRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PoolError::AssetNotFound)?;
+        if record.state == AssetLifecycleState::Retired {
+            return Err(PoolError::AssetAlreadyRetired);
+        }
+        if record.state != AssetLifecycleState::Restricted {
+            return Err(PoolError::InvalidAssetTransition);
+        }
+        let total_shares = Self::total_shares(&env, &token);
+        let total_managed_assets = Self::total_managed_assets(&env, &token);
+        let total_outstanding = Self::read_total_outstanding(&env, &token);
+        if total_shares > 0
+            || total_managed_assets > 0
+            || total_outstanding > 0
+            || pending_withdrawals > 0
+        {
+            return Err(PoolError::AssetHasOutstandingLiabilities);
+        }
+        let from = record.state;
+        record.version = record.version.checked_add(1).expect("version overflow");
+        record.state = AssetLifecycleState::Retired;
+        record.updated_at_ledger = env.ledger().sequence();
+        record.updated_by = admin.clone();
+        record.reason = reason.clone();
+        env.storage().persistent().set(&key, &record);
+        Self::bump_persistent_ttl(&env, &key);
+        Self::append_asset_history(
+            &env,
+            &token,
+            record.version,
+            from,
+            record.state,
+            &admin,
+            &reason,
+        );
+        Ok(record)
+    }
+
+    /// Read the current versioned asset lifecycle state (#709).
+    pub fn get_asset_lifecycle(env: Env, token: Address) -> Option<AssetLifecycleRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AssetLifecycle(token))
+    }
+
+    /// Read bounded paginated lifecycle history for an asset (#709, #710).
+    pub fn get_asset_lifecycle_history(
+        env: Env,
+        token: Address,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<AssetHistoryPage, PoolError> {
+        if limit == 0 || limit > MAX_SNAPSHOT_PAGE_SIZE {
+            return Err(PoolError::InvalidPageLimit);
+        }
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AssetHistoryCount(token.clone()))
+            .unwrap_or(0);
+        let start = cursor.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let mut items: Vec<AssetTransitionRecord> = Vec::new(&env);
+        for idx in start..end {
+            if let Some(entry) = env
+                .storage()
+                .persistent()
+                .get::<_, AssetTransitionRecord>(&DataKey::AssetHistoryEntry(token.clone(), idx))
+            {
+                items.push_back(entry);
+            }
+        }
+        let next_cursor = if end < total { Some(end) } else { None };
+        Ok(AssetHistoryPage {
+            snapshot_ledger: env.ledger().sequence(),
+            token,
+            total_entries: total,
+            next_cursor,
+            items,
+        })
+    }
+
+    // ── Bounded Read-Only Portfolio Snapshots for Indexers (#710) ───────
+
+    /// Paginated read-only snapshot of LP positions for `token` using a stable
+    /// append-only depositor cursor and enforcing `1 <= limit <= MAX_SNAPSHOT_PAGE_SIZE`.
+    pub fn get_pool_positions_snapshot(
+        env: Env,
+        token: Address,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<PoolPositionsSnapshotPage, PoolError> {
+        if limit == 0 || limit > MAX_SNAPSHOT_PAGE_SIZE {
+            return Err(PoolError::InvalidPageLimit);
+        }
+        let total_entries: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TokenDepositorCount(token.clone()))
+            .unwrap_or(0);
+        let total_managed = Self::total_managed_assets(&env, &token);
+        let total_shares = Self::total_shares(&env, &token);
+        let start = cursor.min(total_entries);
+        let end = start.saturating_add(limit).min(total_entries);
+
+        let mut items: Vec<LenderPositionSnapshot> = Vec::new(&env);
+        for idx in start..end {
+            if let Some(provider) = env
+                .storage()
+                .persistent()
+                .get::<_, Address>(&DataKey::TokenDepositorAt(token.clone(), idx))
+            {
+                let shares = Self::read_shares(&env, &provider, &token);
+                let estimated_assets = if shares > 0 {
+                    Self::calc_assets_to_redeem(shares, total_managed, total_shares)
+                } else {
+                    0
+                };
+                let deposit_ledger: u32 = env
+                    .storage()
+                    .persistent()
+                    .get(&DataKey::DepositTimestamp(provider.clone(), token.clone()))
+                    .unwrap_or(0);
+                items.push_back(LenderPositionSnapshot {
+                    provider,
+                    shares,
+                    estimated_assets,
+                    deposit_ledger,
+                });
+            }
+        }
+        let next_cursor = if end < total_entries { Some(end) } else { None };
+        Ok(PoolPositionsSnapshotPage {
+            snapshot_ledger: env.ledger().sequence(),
+            token,
+            total_managed_assets: total_managed,
+            total_shares,
+            total_entries,
+            next_cursor,
+            items,
+        })
+    }
+
+    /// Return the standardized contract event schema version (#711).
+    pub fn get_event_schema_version(_env: Env) -> EventSchemaMeta {
+        EventSchemaMeta {
+            major: EVENT_SCHEMA_MAJOR,
+            minor: EVENT_SCHEMA_MINOR,
+        }
     }
 }
 
