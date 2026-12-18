@@ -261,90 +261,96 @@ WHERE contract = 'your-contract-id';
 **Solutions**:
 1. Increase `INDEXER_BACKOFF_MAX_MS` to back off longer
 2. Reduce `INDEXER_INTERVAL_CATCH_UP_MS` to space out requests
-3. Reduce `INDEXER_BATCH_SIZE_CATCH_UP` to reduce RPC payload size
+3. Reduce `INDEXER_BATCH_SIZE_CATCH_UP`
 
-### Issue: Not catching up despite being in "Catch-Up" mode
+## Versioned Ledger-Event SDK for Downstream Indexers
 
-**Cause**: RPC returning fewer events than expected or indexer processing slow
+Downstream indexers consume ledger events through a versioned SDK rather than
+reading raw contract events directly. The SDK is the single source of truth for
+event decoding, schema-version negotiation, unknown-field handling, and cursor
+semantics.
 
-**Diagnosis**:
-```sql
-SELECT COUNT(*) as events_indexed_since_start,
-       MAX(ledger_closed_at) as newest_event,
-       DATE_TRUNC('hour', MAX(ledger_closed_at)) as hour
-FROM indexed_events
-GROUP BY hour
-ORDER BY hour DESC
-LIMIT 24;
-```
+### Supported Event States
 
-**Solutions**:
-1. Increase `INDEXER_BATCH_SIZE_CATCH_UP` (with caution)
-2. Reduce `INDEXER_INTERVAL_CATCH_UP_MS` further
-3. Check database write performance (disk I/O, connection pool)
+Each decoded ledger event carries an explicit `state`:
 
-## Compatibility
+| State | Meaning | Consumer action |
+|-------|---------|-----------------|
+| `pending` | Observed on-chain, not yet finalized | Buffer; do not apply financial effects |
+| `finalized` | Confirmed at or below the finalized ledger | Safe to apply |
+| `reorged` | Previously finalized, invalidated by a reorg | Roll back any applied effect for this event id |
 
-### Backward Compatibility
+Invalid or stale transitions (e.g. `reorged` → `finalized` for the same event
+id, or applying a `pending` event) are rejected by the SDK with a typed
+`LedgerEventError` and produce **no partial financial side effects**.
 
-✓ All existing APIs unchanged  
-✓ No breaking database changes  
-✓ Existing webhooks/events unaffected  
-✓ Deployed contracts continue to work  
-✓ Falls back to fixed behavior when disabled  
+### Input Constraints
 
-### Version Matrix
+- Financial amounts are decoded as exact integer units (no floating point).
+  Amounts that do not fit the declared integer width are rejected.
+- `ledger` and `eventIndex` are non-negative integers; `eventId` is the
+  deterministic `(contractId, ledger, eventIndex)` tuple.
+- Cursors are opaque, monotonic, and stable across restarts. A cursor that is
+  malformed, from a different `contractId`, or ahead of the requested ledger
+  range is rejected as stale.
 
-| Version | Adaptive | Feature Flag | Migration Required |
-|---------|----------|--------------|-------------------|
-| < This | No | N/A | N/A |
-| This | Yes (default) | `INDEXER_ADAPTIVE_SCHEDULING` | Yes (1 new table) |
-| Future | Yes | Hardcoded | None |
+### Authorization / Consent
 
-## FAQ
+- Reading events requires a scoped read credential for the target `contractId`.
+- The SDK never mutates chain state; it only decodes and validates.
+- Consumers must opt in to a schema version explicitly (see negotiation below);
+  implicit upgrades are not performed.
 
-**Q: Will this increase RPC usage?**  
-A: Slightly - adaptive mode processes more batches when behind. However, the overall lag recovery is faster, reducing total RPC calls over time.
+### Schema-Version Negotiation
 
-**Q: Can I disable it?**  
-A: Yes - set `INDEXER_ADAPTIVE_SCHEDULING=false` to use fixed intervals (original behavior).
+- Every event envelope declares `schemaVersion` (semver `major.minor`).
+- The SDK advertises `SUPPORTED_SCHEMA_VERSIONS`. On connect, the consumer and
+  SDK negotiate the highest mutually supported **major** version.
+- A major-version mismatch is a hard failure (`UnsupportedSchemaVersionError`);
+  the SDK refuses to decode rather than guessing.
+- Minor-version differences are forward-compatible: unknown fields are ignored
+  deterministically (see below).
 
-**Q: What happens if the indexer restarts?**  
-A: Scheduler state is loaded from the database, preserving the current mode and backoff state. This allows catch-up to resume smoothly.
+### Unknown-Field Handling
 
-**Q: How do I know if it's working?**  
-A: Check the `indexer_scheduler_mode` gauge and `indexer_mode_transitions_total` counter. In Prometheus:
-```promql
-# Current mode
-indexer_scheduler_mode{contract_id="..."}
+- Unknown fields are preserved on the raw envelope and ignored during typed
+  decoding. They never cause a decode failure within the same major version.
+- Unknown fields are **not** forwarded into financial calculations.
+- If a required field is missing, decoding fails with `MissingFieldError` and no
+  partial event is emitted.
 
-# Mode transition rate (should be < 1/hour normally)
-rate(indexer_mode_transitions_total[1h])
+### Stable Cursor & Retry / Idempotency
 
-# Lag trend (should be stable/decreasing)
-indexer_lag_ledgers
-```
+- `nextCursor` is derived deterministically from the last finalized event id and
+  is safe to persist and resume from after a crash.
+- Replaying from a cursor is idempotent: events already applied (matched by
+  `eventId`) are skipped, so retries never double-apply financial effects.
+- A cursor older than the retention window is rejected as stale
+  (`StaleCursorError`); consumers must resync from a snapshot.
 
-**Q: What if thresholds need adjustment?**  
-A: Thresholds are configurable via environment variables. Restart the indexer after changes - no database schema change needed.
+### Failure Behavior
 
-## Security Considerations
+| Failure | Error type | Side effects |
+|---------|-----------|--------------|
+| Unsupported major version | `UnsupportedSchemaVersionError` | None |
+| Missing required field | `MissingFieldError` | None |
+| Invalid/stale cursor | `StaleCursorError` | None |
+| Invalid state transition | `LedgerEventError` | None |
+| RPC/dependency failure | `DependencyError` | Retry with backoff; no partial apply |
 
-**Threat**: DoS via rapid configuration changes  
-**Mitigation**: Configuration is environment-only, no runtime API
+### Compatibility & Migration
 
-**Threat**: Unbounded backoff  
-**Mitigation**: Backoff capped at 135 seconds, consecutive_failures counter bounded
+- Adding optional fields is a **minor** bump and is backward compatible.
+- Removing/renaming fields or changing integer widths is a **major** bump and
+  requires a coordinated consumer upgrade.
+- Stored cursors remain valid across minor bumps; a major bump requires
+  consumers to resync from a snapshot before resuming.
+- Fixtures are run across every supported contract release in CI before the SDK
+  is published, ensuring decoding parity across versions.
 
-**Threat**: Information disclosure  
-**Mitigation**: All metrics are operational health; no PII or secrets
+### Validation Evidence
 
-**Threat**: Resource exhaustion during catch-up  
-**Mitigation**: Batch sizes capped at 500, intervals never below 3 seconds
-
-## References
-
-- Design: `docs/ADAPTIVE_INDEXER_DESIGN.md`
-- Tests: `src/services/__tests__/adaptiveScheduler.test.ts`
-- Integration: `src/services/eventIndexer.ts`, `src/services/indexerManager.ts`
-- Metrics: `src/middleware/metrics.ts`
+- Fixture suite: `sdk/__tests__/fixtures/` covers every supported contract
+  release for the success path plus boundary, retry/idempotency, access-control,
+  and dependency-failure cases.
+- Reproducible validation: `npm run test:sdk-fixtures` (run in CI on publish).

@@ -234,89 +234,81 @@ INDEXER_ADAPTIVE_SCHEDULING=true
 
 ### Scenario 3: Ledger Gap + Slow Recovery
 - **Gap detected**: 200-ledger gap
-- **Catch-Up mode**: 3s interval, 500 batch
-- **RPC slow**: Backoff kicks in (5s → 15s → 45s)
-- **Recovery**: RPC recovers, backoff resets, catch-up continues
-- **Caught up**: Lag ≤ 50, return to Caught-Up mode
+- **Mode**: Catch-Up (3s interval, 500 batch)
+- **RPC slow**: Poll takes 10s, backoff applied
+- **Recovery**: Gap closes, mode transitions to Caught-Up
 
-## Governed Data-Access Request Workflow for Analysts
+## Versioned Ledger-Event SDK for Downstream Indexers
 
-Sensitive analytical datasets (e.g., per-account loan history, indexed event streams) require a governed, auditable access workflow. This section defines the contract for that workflow so that grants are purpose-bound, minimal, time-limited, and attributable.
+Downstream indexers consume ledger events through a published, versioned SDK. The SDK is the single contract between the backend event producer and external consumers; it must be deterministic, auditable, and safe to retry.
 
-### Supported States
+### Supported Event States
 
-An access request moves through the following states:
+Every decoded ledger event carries an explicit `state`:
 
-| State | Meaning |
-|-------|---------|
-| `requested` | Analyst submitted a request; awaiting approver decision |
-| `approved` | Approver accepted the request; grant not yet issued |
-| `granted` | Access is active until `expires_at` |
-| `denied` | Approver rejected the request (terminal) |
-| `revoked` | An active grant was withdrawn before expiry (terminal) |
-| `expired` | Grant lapsed past `expires_at` (terminal, set by the sweeper) |
+| State | Meaning | Consumer action |
+|-------|---------|-----------------|
+| `pending` | Observed on-chain, not yet finalized | Buffer only; do not apply financial effects |
+| `finalized` | Confirmed at required ledger depth | Safe to apply; idempotent by `eventId` |
+| `reorged` | Previously observed event invalidated by a reorg | Roll back any applied effect for `eventId` |
+| `failed` | Event could not be decoded or validated | Reject; surface error; no partial side effects |
 
-### Transition Rules
-
-Valid transitions (all others are rejected with `409 Conflict` and no side effects):
-
-- `requested → approved` (by designated approver)
-- `requested → denied` (by designated approver)
-- `approved → granted` (by grantor/system)
-- `granted → revoked` (by approver or grantor)
-- `granted → expired` (by system sweeper only)
-
-Stale actions (e.g., approving an already-`granted` request, revoking an `expired` grant) are rejected atomically; the request row is not mutated and no audit record is written for the rejected attempt beyond a `rejected_transition` log line.
+Invalid or stale actions (e.g., applying a `pending` event, or re-applying a `reorged` event) MUST be rejected by the SDK without partial financial side effects.
 
 ### Input Constraints
 
-A request is rejected at creation (`422 Unprocessable Entity`) unless all of the following hold:
+- `eventId`: non-empty, stable, globally unique string; used as the idempotency key.
+- `ledger`: non-negative integer; strictly monotonic per cursor.
+- `schemaVersion`: semver string (`MAJOR.MINOR.PATCH`); unknown majors are rejected.
+- `amount`: exact integer in the asset's smallest unit (no floats, no rounding).
+- `contract`: valid contract identifier matching the configured allow-list.
 
-- **Stated purpose**: `purpose` is a non-empty string (≤ 500 chars) describing the analytical question.
-- **Minimal dataset**: `dataset_scope` is a non-empty allow-listed set of dataset identifiers; wildcard/`*` scopes are rejected.
-- **Bounded expiry**: `expires_at` is in the future and no more than `MAX_ACCESS_TTL` (default 30 days) from `requested_at`.
-- **Designated approver**: `approver_id` is present and **must differ from** `requester_id` (no self-approval).
+### Schema-Version Negotiation
+
+1. Consumer declares `supportedSchemaVersions` (e.g., `["1.x"]`) at client construction.
+2. SDK negotiates against the event's `schemaVersion`:
+   - **Same major, lower/equal minor**: decode normally.
+   - **Same major, higher minor**: decode known fields; unknown fields handled per rules below.
+   - **Unknown major**: reject with `UnsupportedSchemaVersionError`; no partial decode.
+3. Negotiation is deterministic and side-effect free; it never mutates persisted cursor state on failure.
+
+### Unknown-Field Handling
+
+- Unknown fields are preserved verbatim in `raw` and ignored for typed decoding.
+- Unknown fields MUST NOT cause decode failure within a supported major version.
+- Unknown fields are never interpreted as financial data; amounts come only from typed, validated fields.
+- A strict mode (`rejectUnknownFields: true`) is available for consumers that require exact schema match.
+
+### Stable Cursor Semantics
+
+- A cursor is an opaque, stable token encoding `(ledger, eventId)` position.
+- Cursors are monotonic: advancing never moves backward for the same consumer.
+- Replaying from a cursor is idempotent: events already applied (by `eventId`) are skipped.
+- Stale cursors (older than the retention window) are rejected with `StaleCursorError`; consumers must resync from a snapshot rather than silently skipping events.
+- Cursor persistence is the consumer's responsibility; the SDK never advances a cursor until the event is durably applied.
+
+### Retry & Idempotency
+
+- All SDK reads are safe to retry; retries use the same cursor and `eventId` set.
+- Applying an event is idempotent by `eventId`; duplicate delivery produces no additional financial effect.
+- Transient transport failures retry with bounded exponential backoff; permanent decode/validation failures do not retry.
+- On any failure, no partial financial side effects are committed.
 
 ### Authorization & Consent
 
-- Only the designated `approver_id` may transition `requested → approved|denied`.
-- Only a grantor (role `data:grant`) or the system may transition `approved → granted`.
-- The requester can never approve or grant their own request, even if they hold the approver role.
-- Revocation requires the approver, the grantor, or an admin with `data:revoke` scope.
+- Reading ledger events requires a scoped API credential (`indexer:read`).
+- The SDK never stores or logs credentials; tokens are supplied by the host application.
+- Consumers must acknowledge the schema version they negotiate; mismatches are surfaced explicitly.
 
-### Audit Log
+### Compatibility & Migration
 
-Every `granted`, `revoked`, and `expired` transition writes an immutable audit record:
+- **Minor versions** are additive: new optional fields only; existing consumers continue to decode.
+- **Major versions** may change semantics; consumers must opt in via `supportedSchemaVersions`.
+- Deprecations are announced at least one minor version ahead and documented in the SDK changelog.
+- Stored cursors remain valid across minor upgrades; major upgrades require a documented resync path.
 
-```json
-{
-  "event": "data_access_granted",
-  "request_id": "dar_01H...",
-  "actor_id": "user_123",
-  "actor_role": "data:grant",
-  "requester_id": "user_456",
-  "dataset_scope": ["loan_history", "indexed_events"],
-  "purpose": "Q4 delinquency cohort analysis",
-  "expires_at": "2026-11-15T00:00:00Z",
-  "timestamp": "2026-10-16T12:00:00Z",
-  "reason": null
-}
-```
+### Validation & Fixtures
 
-Revocations and expirations include a `reason` (`manual_revoke` or `ttl_expired`). Audit records are append-only and never updated or deleted.
-
-### Automatic Expiry
-
-A scheduled sweeper transitions `granted` requests whose `expires_at` has passed to `expired`, writes the corresponding audit record, and removes the effective permission. The sweeper is idempotent: re-running it on an already-`expired` request is a no-op.
-
-### Persistence & Compatibility
-
-- New table `data_access_requests` (id, requester_id, approver_id, purpose, dataset_scope JSONB, state, requested_at, expires_at, decided_at, revoked_at, reason).
-- New append-only table `data_access_audit_log`.
-- These are additive; no existing indexer tables or API responses change shape. Existing `/indexer/status` consumers are unaffected.
-
-### Failure Behavior
-
-- Invalid transitions and constraint violations return `4xx` with a machine-readable `code` and leave persisted state unchanged (no partial grants).
-- Grant issuance and audit write occur in a single transaction; if the audit write fails, the grant is rolled back.
-- Dependency failures (DB unavailable) surface as `503` and are safe to retry; the sweeper retries on the next tick.
+- Fixtures are maintained for every supported contract release and run in CI before publishing.
+- Coverage includes: successful decode, unknown-field tolerance, unknown-major rejection, stale-cursor rejection, duplicate-delivery idempotency, reorg rollback, and dependency-failure (RPC/transport) behavior.
+- Publishing is gated on all fixtures passing across every supported contract release.
