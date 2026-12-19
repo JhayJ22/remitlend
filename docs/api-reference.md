@@ -83,6 +83,18 @@ x-api-key: <API_KEY>
 - `admin:indexer` — Indexer operations
 - `admin:scoring` — Scoring operations
 
+**Audience-bound API keys:** bearer API keys (`rlk_…`) carry an audience
+(`api`, `worker`, or `webhook`). Authentication checks the authoritative
+database on every request and rejects cross-audience, expired, suspended,
+revoked, and stale rotated keys with `401`. A rotation permits a bounded
+overlap (0–60 minutes, default 5) so replicas/workers can catch up; the old
+key is rejected after that window.
+
+**States:** `requested` → `approved` → (`suspended` ↔ `approved`) →
+`rotated` → `revoked`. A `requested` credential has no secret and cannot
+authenticate. All transitions are appended to `credential_state_events` and
+the audit log in the same transaction as the state change.
+
 ## Common Response Format
 
 All API responses follow a consistent JSON structure:
@@ -228,6 +240,248 @@ cached, so retrying a consumed challenge requires a new challenge.
 - `401 CHALLENGE_REPLAYED` — Challenge was not issued to this wallet or was already used
 - `429 RateLimitError` — Too many login attempts
 - `503 SERVICE_UNAVAILABLE` — Challenge persistence is unavailable; request a new challenge and retry
+
+---
+
+#### POST /api/v1/auth/api-keys
+
+Issue an audience-bound API key. The caller may only grant scopes it already holds.
+
+**Headers:**
+```
+Authorization: Bearer <JWT_TOKEN>
+Idempotency-Key: <UUID>
+```
+
+**Request:**
+```json
+{
+  "audience": "api",
+  "scopes": ["read:loans"],
+  "expiresAt": "2027-01-01T00:00:00.000Z"
+}
+```
+
+**Response (201):**
+```json
+{
+  "success": true,
+  "data": {
+    "id": 12,
+    "key": "rlk_…",
+    "scopes": ["read:loans"],
+    "expiresAt": "2027-01-01T00:00:00.000Z"
+  }
+}
+```
+
+The secret is returned once. Audit history is available from
+`GET /api/v1/auth/credentials/{id}/history`.
+
+---
+
+#### POST /api/v1/auth/credentials/requests
+
+Request a credential without issuing a secret. An admin approves it later.
+
+**Headers:**
+```
+Authorization: Bearer <JWT_TOKEN>
+Idempotency-Key: <UUID>
+```
+
+**Request:**
+```json
+{
+  "audience": "worker",
+  "scopes": ["admin:indexer"],
+  "expiresAt": "2027-01-01T00:00:00.000Z",
+  "justification": "nightly reconciliation job"
+}
+```
+
+**Response (201):**
+```json
+{
+  "success": true,
+  "data": {
+    "id": 7,
+    "owner": "G…",
+    "audience": "worker",
+    "scopes": ["admin:indexer"],
+    "expiresAt": "2027-01-01T00:00:00.000Z"
+  }
+}
+```
+
+---
+
+#### POST /api/v1/auth/credentials/requests/{id}/approve
+
+Approve a pending credential request atomically and return the one-time secret.
+
+**Headers:**
+```
+Authorization: Bearer <ADMIN_JWT_TOKEN>
+Idempotency-Key: <UUID>
+```
+
+**Response (201):**
+```json
+{
+  "success": true,
+  "data": {
+    "id": 12,
+    "key": "rlk_…",
+    "scopes": ["admin:indexer"],
+    "expiresAt": "2027-01-01T00:00:00.000Z"
+  }
+}
+```
+
+**Errors:**
+- `400 ValidationError` — Request expired or scopes are invalid for the audience
+- `404 NotFound` — Request does not exist
+- `409 Conflict` — Request is no longer pending
+
+---
+
+#### GET /api/v1/auth/credentials
+
+List non-secret metadata for credentials owned by the authenticated wallet.
+
+**Headers:**
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+**Response (200):**
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": 12,
+      "audience": "worker",
+      "scopes": ["admin:indexer"],
+      "status": "approved",
+      "expiresAt": "2027-01-01T00:00:00.000Z"
+    }
+  ]
+}
+```
+
+---
+
+#### GET /api/v1/auth/credentials/{id}/history
+
+Return the append-only state history for one owned credential.
+
+**Headers:**
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+**Response (200):**
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": 1,
+      "action": "CREDENTIAL_APPROVED",
+      "fromStatus": "requested",
+      "toStatus": "approved",
+      "actor": "G…"
+    }
+  ]
+}
+```
+
+---
+
+#### POST /api/v1/auth/credentials/{id}/revoke
+
+Revoke an owned credential. Repeating the request is idempotent.
+
+**Headers:**
+```
+Authorization: Bearer <JWT_TOKEN>
+Idempotency-Key: <UUID>
+```
+
+**Request:**
+```json
+{}
+```
+
+**Response (200):**
+```json
+{
+  "success": true,
+  "data": { "id": 12, "status": "revoked", "alreadyChanged": false }
+}
+```
+
+---
+
+#### GET /api/v1/admin/controls/checklist
+
+Return an actionable per-requirement runtime control report for authentication,
+idempotency, rate limits, webhook verification, privacy, and recovery.
+
+**Headers:**
+```
+Authorization: Bearer <ADMIN_JWT_TOKEN>
+```
+
+**Response (200):**
+```json
+{
+  "success": true,
+  "data": {
+    "overall": "pass",
+    "requirements": [
+      {
+        "id": "authentication",
+        "status": "pass",
+        "evidence": ["ok: JWT_SECRET configured with at least 16 characters"],
+        "action": "No action required."
+      }
+    ]
+  }
+}
+```
+
+---
+
+#### GET /api/v1/meta/versions
+
+Return the machine-readable API version/capability manifest. The response is
+cacheable for 300 seconds with a 60-second stale-while-revalidate window.
+Deprecated surfaces carry `status: "deprecated"`, a sunset timestamp, and a
+successor path; they are never advertised as current.
+
+**Response (200):**
+```json
+{
+  "currentVersion": "v1",
+  "minApiVersion": 1,
+  "maxApiVersion": 1,
+  "versions": [
+    {
+      "id": "v1",
+      "status": "current",
+      "basePath": "/api/v1",
+      "deprecated": false
+    }
+  ],
+  "capabilities": {
+    "authentication": { "status": "current" }
+  },
+  "generatedAt": "2026-08-26T00:00:00.000Z"
+}
+```
 
 ---
 
@@ -895,6 +1149,241 @@ Content-Type: application/json
 **Failures:** `400` invalid or stale input, `401` missing JWT, `503` signing key
 or issuance registry unavailable. Repeated identical requests return the same
 manifest without creating duplicate issuance rows.
+
+---
+
+### Analytics Export Manifests
+Lineage-aware export manifests for regulated analytics reports (#737). Each
+export is generated server-side and sealed with a signed manifest that records
+the schema version, resolved filters, source checkpoints, money units, and
+redaction policy. See
+[ANALYTICS_EXPORT_MANIFESTS.md](./ANALYTICS_EXPORT_MANIFESTS.md) for the full
+contract, verification instructions, and failure states.
+#### POST /api/v1/analytics/reports/exports
+Issues a regulated analytics report together with its signed manifest.
+Requires a valid JWT; `settlement_exceptions` and `discrepancy_ledger`
+additionally require the admin role.
+**Request:**
+```
+Authorization: Bearer <JWT>
+Content-Type: application/json
+{
+  "reportType": "protocol_stats",
+  "format": "csv",
+  "filters": {
+    "from": "2026-05-16T12:00:00.000Z",
+    "to": "2026-06-15T12:00:00.000Z",
+    "bucket": "day"
+  }
+}
+```
+`reportType` is one of `protocol_stats`, `settlement_exceptions`,
+`discrepancy_ledger`. `format` is `csv` or `json` (default `csv`). The filter
+window must satisfy `from < to`, a span of at most 366 days, and `to` no more
+than 60 seconds in the future; `bucket`, `status`, and `severity` are optional.
+Money amounts in the payload are exact integer stroop strings; subject-level
+identifiers are pseudonymised per the signed redaction policy.
+**Response (201 Created):**
+### Data Quality Contracts
+
+Data quality contracts define nullability, uniqueness, referential integrity,
+range, and freshness checks for the critical financial tables that feed
+regulated analytics reports. See
+[DATA_QUALITY_CONTRACTS.md](./DATA_QUALITY_CONTRACTS.md) for the full contract
+registry, blocking policy, and verification instructions.
+
+#### GET /api/v1/admin/data-quality/contracts
+
+Returns the full contract registry with the most recent run result per contract.
+Responds `200` when all critical contracts pass, `503` when any critical contract
+has a failing latest result. Read-only; never modifies financial data.
+Requires admin JWT.
+
+**Response (200):**
+```json
+{
+  "success": true,
+  "data": {
+    "manifest": {
+      "schema": "analytics-export-manifest/v1",
+      "manifestId": "<sha256 hex>",
+      "report": {
+        "type": "protocol_stats",
+        "format": "csv",
+        "filters": {
+          "from": "2026-05-16T12:00:00.000Z",
+          "to": "2026-06-15T12:00:00.000Z",
+          "bucket": "day"
+        },
+        "sha256": "<payload digest>",
+        "rowCount": 5,
+        "generatedAt": "2026-06-15T12:00:00.000Z"
+      },
+      "lineage": {
+        "sourceCheckpoints": [
+          { "source": "ledger_checkpoints", "checkpoint": "ledger:1200", "status": "verified" },
+          { "source": "contract_events", "checkpoint": "ledger:1198", "status": "verified" },
+          { "source": "postgres", "checkpoint": "snapshot:2026-06-15T11:59:59.000Z", "status": "verified" },
+          { "source": "loan_history", "checkpoint": "rows:12@2026-06-15", "status": "verified" }
+        ],
+        "moneyUnits": {
+          "unit": "stroops",
+          "representation": "integer-strings",
+          "scale": 7,
+          "roundingMode": "half_even",
+          "displayDp": 2,
+          "amountFields": ["volumeByBucket[].totalOriginated", "volumeByBucket[].totalRepaid"]
+        },
+        "redactionPolicy": {
+          "policyId": "aggregate-only/v1",
+          "subjectPseudonyms": "none",
+          "redactedFields": ["subject-level records"],
+          "notes": "Protocol aggregates only."
+        }
+      },
+      "requesterHash": "<daily salted hash; no wallet address>",
+      "issuedAt": "2026-06-15T12:00:00.000Z",
+      "verification": {
+        "algorithm": "Ed25519",
+        "keyId": "analytics-export-signing-default",
+        "instructions": "/docs/ANALYTICS_EXPORT_MANIFESTS.md"
+      },
+      "signature": "<base64>"
+    },
+    "downloadUrl": "/api/v1/analytics/reports/exports/<manifestId>",
+    "manifestUrl": "/api/v1/analytics/reports/exports/<manifestId>/manifest",
+    "payload": "\"section\",\"label\",\"value\",\"value2\"\n...",
+    "contentType": "text/csv; charset=utf-8",
+    "filename": "protocol-stats-2026-05-16_2026-06-15.csv"
+  }
+}
+```
+**Failures:** `400` invalid report type, format, or filter window (including
+inverted or over-long windows), `401` missing JWT, `403` admin-only report
+requested by a non-admin, `503` signing key missing/invalid or a report or
+lineage dependency unavailable. Replays while the underlying data is unchanged
+return the stored manifest and payload without a duplicate issuance row.
+#### GET /api/v1/analytics/reports/exports/{manifestId}
+Downloads the exact canonical bytes sealed by a manifest. Requires a valid JWT;
+the per-report authorization floor enforced at issuance is re-checked here.
+The response carries `X-Export-Manifest-Id` and a URL-encoded
+`X-Export-Manifest` header holding the signed manifest.
+**Response (200 OK):**
+```
+Content-Type: text/csv; charset=utf-8
+Content-Disposition: attachment; filename="protocol-stats-2026-05-16_2026-06-15.csv"
+X-Export-Manifest-Id: <manifestId>
+X-Export-Manifest: <url-encoded signed manifest JSON>
+
+<section,label,value,value2 CSV body — byte-for-byte the payload the manifest sealed>
+```
+**Failures:** `400` malformed manifest id, `401` missing JWT, `403` admin-only
+report requested by a non-admin, `404` unknown manifest id.
+#### GET /api/v1/analytics/reports/exports/{manifestId}/manifest
+Returns the signed manifest for an issued export. Requires a valid JWT and the
+same per-report authorization as the download itself.
+**Response (200 OK):**
+    "registryDigest": "<sha256 hex>",
+    "contractCount": 15,
+    "anyFailingCritical": false,
+    "contracts": [
+      {
+        "name": "loan_history.principal_amount.range",
+        "table": "loan_history",
+        "checkType": "range",
+        "severity": "critical",
+        "blocksReportTypes": ["protocol_stats"],
+        "latestRun": { "passed": true, "violationCount": 0, "checkedAt": "2026-06-15T12:00:00.000Z" }
+      }
+    ]
+  }
+}
+```
+
+**Failures:** `401` missing JWT, `403` non-admin, `503` a critical contract is currently failing.
+
+#### POST /api/v1/admin/data-quality/contracts/run
+
+Triggers an on-demand evaluation of all contracts (or a named subset), persists
+each result to the append-only `data_quality_contract_runs` table, and returns
+the full report. No financial side effects. Requires admin JWT.
+
+**Request (optional body):**
+```json
+{ "contractNames": ["loan_history.principal_amount.range", "ledger_checkpoints.verified.freshness"] }
+```
+
+**Response (200 — all pass):**
+```json
+{
+  "success": true,
+  "data": {
+    "schema": "analytics-export-manifest/v1",
+    "manifestId": "<sha256 hex>",
+    "report": {
+      "type": "discrepancy_ledger",
+      "format": "csv",
+      "sha256": "<payload digest>",
+      "rowCount": 1
+    },
+    "lineage": {
+      "sourceCheckpoints": [],
+      "moneyUnits": { "unit": "stroops", "scale": 7 },
+      "redactionPolicy": { "policyId": "subject-hash/v1" }
+    }
+  }
+}
+```
+**Failures:** `400` malformed manifest id, `401` missing JWT, `403` admin-only
+report, `404` unknown manifest id.
+#### GET /api/v1/analytics/reports/verification-key
+Returns the current public verification key for analytics export manifests.
+Public endpoint; no authentication required. The private signing key is never
+returned or derivable from this response.
+**Response (200 OK):**
+    "runId": "<uuid>",
+    "checkedAt": "2026-06-15T12:00:00.000Z",
+    "passed": true,
+    "criticalFailures": 0,
+    "warnings": 0,
+    "results": [{ "contractName": "loan_history.loan_id.nullability", "passed": true, "violationCount": 0 }]
+  }
+}
+```
+
+**Failures:** `400` invalid `contractNames`, `401` missing JWT, `403` non-admin, `503` critical failure.
+
+#### GET /api/v1/admin/data-quality/contracts/{name}
+
+Returns the static contract definition and paginated run history (default 50, max 200).
+
+**Response (200):**
+```json
+{
+  "success": true,
+  "data": {
+    "schema": "analytics-export-manifest/v1",
+    "algorithm": "Ed25519",
+    "keyId": "analytics-export-signing-default",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n",
+    "instructions": "/docs/ANALYTICS_EXPORT_MANIFESTS.md"
+  }
+}
+```
+**Failure:** `503 SERVICE_UNAVAILABLE` when no valid signing key is configured.
+    "contract": {
+      "name": "reconciliation_discrepancies.dedupe_key.uniqueness",
+      "table": "reconciliation_discrepancies",
+      "checkType": "uniqueness",
+      "severity": "critical",
+      "blocksReportTypes": ["settlement_exceptions", "discrepancy_ledger"]
+    },
+    "history": [{ "runId": "<uuid>", "passed": true, "violationCount": 0, "checkedAt": "2026-06-15T12:00:00.000Z" }]
+  }
+}
+```
+
+**Failures:** `401` missing JWT, `403` non-admin, `404` unknown contract name.
 
 ---
 

@@ -272,6 +272,34 @@ subscriber can correlate the call with the event that caused it.
 
 ---
 
+## Issued credentials
+
+**Source of truth:** `backend/src/services/apiKeyService.ts`,
+`backend/migrations/1814000000000_credential-lifecycle.js`, and
+`backend/migrations/1809000000000_api-keys.js`.
+
+```
+requested ──► approved ──► suspended ──► approved
+                 │             │
+                 ├──► rotated  └──► revoked
+                 └──► revoked
+```
+
+| State | Meaning | Behaviour |
+| --- | --- | --- |
+| `requested` | Approval request with no secret material. | Cannot authenticate; expires if not approved before `expires_at`. |
+| `approved` | Active least-privilege credential. | Accepted only for its configured audience; every authentication reads authoritative database state. |
+| `suspended` | Temporarily disabled by the owner. | Rejected immediately; `approved` restores access after review. |
+| `rotated` | Superseded during a bounded overlap window. | Accepted only until `overlap_until`, so replicas/workers converge before hard revocation. |
+| `revoked` | Terminal revocation. | Rejected consistently by every replica; repeated revoke is idempotent. |
+
+Each transition writes `credential_state_events` and an audit-log entry in the
+same transaction as the `api_keys` update. Audience mismatches, expired
+credentials, suspended credentials, and stale rotated credentials are rejected
+with `401` before any route handler can produce a financial side effect.
+
+---
+
 ## Indexer and checkpoints
 
 **Source of truth:** `backend/src/services/eventIndexer.ts`,

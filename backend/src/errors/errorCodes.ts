@@ -527,6 +527,8 @@ export function getDefaultErrorCodeForStatus(status: number): ErrorCode {
     default:
       return ErrorCode.INTERNAL_ERROR;
   }
+}
+
 export function getErrorCodeInventory(): ErrorCodeMetadata[] {
   return Object.values(ERROR_CODE_REGISTRY);
 }
@@ -553,3 +555,23 @@ export const OPERATIONS_ERROR_CODES: readonly ErrorCode[] = [
 export function isOperationsErrorCode(code: ErrorCode): boolean {
   return OPERATIONS_ERROR_CODES.includes(code);
 }
+
+export const ERROR_CODES = ErrorCode;
+export const ERROR_REGISTRY = ERROR_CODE_REGISTRY;
+
+export function isRegisteredErrorCode(code: string): boolean {
+  return Object.prototype.hasOwnProperty.call(ERROR_CODE_REGISTRY, code);
+}
+
+export function getErrorDefinition(code: string) {
+  const metadata = ERROR_CODE_REGISTRY[code as ErrorCode];
+  if (!metadata) return undefined;
+  return {
+    ...metadata,
+    status: metadata.httpStatus,
+    docsUrl: metadata.documentationUrl,
+  };
+}
+/** @deprecated Use getErrorMetadata instead. Alias kept for backward compatibility. */
+/** @deprecated Use getErrorMetadata instead. */
+export const getErrorDefinition = getErrorMetadata;

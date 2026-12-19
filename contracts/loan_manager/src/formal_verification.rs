@@ -202,6 +202,52 @@ fn inv4_repayment_monotonically_reduces_debt() {
     assert_eq!(manager.get_collateral(&loan_id), 0);
 }
 
+// Partial payments in opposite orders must not release any escrowed collateral.
+// The collateral is returned only when the authoritative loan state is Repaid.
+#[test]
+fn inv9_partial_repayment_preserves_collateral_across_payment_orderings() {
+    let env = Env::default();
+    let (manager, nft, pool, token) = setup(&env);
+    let token_client = TokenClient::new(&env, &token);
+    mint(&env, &token, &pool, 20_000);
+    let borrower = borrower_with_score(&env, &nft, 700);
+    mint(&env, &token, &borrower, 20_000);
+    manager.set_min_repayment_amount(&1);
+
+    let first = manager.request_loan(&borrower, &1_000, &TERM);
+    manager.approve_loan(&first);
+    manager.deposit_collateral(&first, &200);
+    let second = manager.request_loan(&borrower, &1_000, &TERM);
+    manager.approve_loan(&second);
+    manager.deposit_collateral(&second, &200);
+    let escrowed_before_repayments = token_client.balance(&manager.address);
+    assert_eq!(escrowed_before_repayments, 400);
+
+    env.ledger().set_sequence_number(2_000);
+    for (loan_id, payments) in [(first, [1, 100]), (second, [100, 1])] {
+        for payment in payments {
+            manager.repay(&borrower, &loan_id, &payment);
+            assert_eq!(manager.get_loan(&loan_id).status, LoanStatus::Approved);
+            assert_eq!(manager.get_collateral(&loan_id), 200);
+            assert_eq!(
+                token_client.balance(&manager.address),
+                escrowed_before_repayments
+            );
+        }
+
+        let loan = manager.get_loan(&loan_id);
+        let remaining_debt = loan.amount + loan.accrued_interest + loan.accrued_late_fee
+            - loan.principal_paid
+            - loan.interest_paid
+            - loan.late_fee_paid;
+        manager.repay(&borrower, &loan_id, &remaining_debt);
+        assert_eq!(manager.get_loan(&loan_id).status, LoanStatus::Repaid);
+        assert_eq!(manager.get_collateral(&loan_id), 0);
+    }
+
+    assert_eq!(token_client.balance(&manager.address), 0);
+}
+
 // INV-5: interest and late-fee accumulators are non-negative at any ledger time,
 // including far in the future where naive accrual maths tends to overflow or
 // wrap.

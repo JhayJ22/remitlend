@@ -4,6 +4,34 @@
 
 RemitLend list endpoints use keyset (seek-based) pagination to provide stable pagination under concurrent writes. This document specifies the API contract that both backend and frontend must maintain.
 
+
+## Covered endpoints (#744)
+
+| Endpoint | Table | seq column added | Notes |
+|----------|-------|------------------|-------|
+| `GET /api/v1/loans/borrower/:borrower` | `contract_events` | migration 1800000000000 | Keyset over MAX(seq) per loan; `page=N` → `Deprecation: true` |
+| `GET /api/v1/notifications` | `notifications` | migration 1816000000000 | `page=N` → `Deprecation: true` |
+| `GET /api/v1/admin/audit-logs` | `audit_logs` | migration 1816000000000 | Replaces id-based cursor; `page=N` → `Deprecation: true` |
+| `GET /api/v1/admin/disputes` | `loan_disputes` | migration 1800000000000 | `pageInfo` added; `page` alias kept for backward compat |
+| `GET /api/v1/remittances` | `remittances` | migration 1800000000000 | `pageInfo` added; `page` alias kept |
+| `GET /api/v1/pool/depositor/:address/yield-history` | Computed series | n/a | `pageInfo` wrapper; always `hasNext=false` |
+
+## Deprecated offset parameters
+
+Passing `?page=N` to any of the above endpoints is accepted for backward
+compatibility but triggers these response headers and the offset value is
+silently ignored:
+
+```
+Deprecation: true
+Sunset: Fri, 31 Jul 2027 00:00:00 GMT
+Link: <...>; rel="successor-version"; title="Cursor pagination"
+```
+
+Migrate to cursor-based navigation using the `cursor` and `snapshot_seq`
+parameters described in the API Response Contract section below.
+
+
 ## Problem
 
 OFFSET/LIMIT pagination is vulnerable to window instability:

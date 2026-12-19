@@ -176,6 +176,14 @@ export const getRemittances = asyncHandler(async (req: Request, res: Response) =
   res.json({
     success: true,
     data: remittances,
+    pageInfo: {
+      hasNext: nextCursor !== null,
+      nextCursor,
+      snapshotSeq: actualSnapshotSeq.toString(),
+      limit,
+      totalAtSnapshot,
+    },
+    // Deprecated: use pageInfo instead
     page: {
       next_cursor: nextCursor,
       snapshot_seq: actualSnapshotSeq.toString(),

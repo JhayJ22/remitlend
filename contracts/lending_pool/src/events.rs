@@ -1,14 +1,33 @@
-use crate::DataKey;
+use crate::{AssetLifecycleState, DataKey};
 use soroban_sdk::{Address, Env, Symbol};
+
+/// Canonical event schema version for `lending_pool` financial events (#711).
+/// - Increment `EVENT_SCHEMA_MINOR` for backwards-compatible additive fields.
+/// - Increment `EVENT_SCHEMA_MAJOR` only for breaking topic/payload changes.
+pub const EVENT_SCHEMA_MAJOR: u32 = 1;
+pub const EVENT_SCHEMA_MINOR: u32 = 0;
+
+/// Publish a standardized versioned event envelope marker alongside financial
+/// events so indexers can distinguish additive minor evolutions from breaking
+/// major releases without guessing (#711).
+pub fn emit_envelope_meta(env: &Env, event_name: Symbol) {
+    let topics = (Symbol::new(env, "EventSchemaV1"), event_name);
+    env.events().publish(
+        topics,
+        (EVENT_SCHEMA_MAJOR, EVENT_SCHEMA_MINOR, env.ledger().sequence()),
+    );
+}
 
 pub fn deposit(env: &Env, provider: Address, token: Address, amount: i128, shares_minted: i128) {
     let topics = (Symbol::new(env, "Deposit"), provider, token);
     env.events().publish(topics, (amount, shares_minted));
+    emit_envelope_meta(env, Symbol::new(env, "Deposit"));
 }
 
 pub fn withdraw(env: &Env, provider: Address, token: Address, amount: i128, shares_burned: i128) {
     let topics = (Symbol::new(env, "Withdraw"), provider, token);
     env.events().publish(topics, (amount, shares_burned));
+    emit_envelope_meta(env, Symbol::new(env, "Withdraw"));
 }
 
 #[allow(dead_code)]
@@ -120,4 +139,28 @@ pub fn cumulative_yield_limit_updated(env: &Env, token: Address, limit: i128) {
 pub fn yield_distribution_period_updated(env: &Env, token: Address, period_ledgers: u32) {
     let topics = (Symbol::new(env, "YieldDistributionPeriodUpdated"), token);
     env.events().publish(topics, period_ledgers);
+}
+
+pub fn asset_lifecycle_transition(
+    env: &Env,
+    token: Address,
+    version: u32,
+    from_state: AssetLifecycleState,
+    to_state: AssetLifecycleState,
+    actor: Address,
+    reason: Symbol,
+) {
+    let topics = (Symbol::new(env, "AssetLifecycle"), token);
+    env.events().publish(
+        topics,
+        (
+            EVENT_SCHEMA_MAJOR,
+            EVENT_SCHEMA_MINOR,
+            version,
+            from_state,
+            to_state,
+            actor,
+            reason,
+        ),
+    );
 }

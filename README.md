@@ -262,3 +262,10 @@ For details on how to report a security vulnerability, please see our [Security 
 We w
 
 /* … truncated 1600 chars — edit only what you need near the top … */
+<!-- handsoff-issue-834 -->
+- #834: frontend: implement locale-aware date, calendar, and timezone preferences
+<!-- handsoff-issue-833 -->
+- #833: frontend: add assisted application mode with save-and-resume checkpoints
+
+<!-- handsoff-issue-717 -->
+- #717: contracts: constrain configurable schedules and vector cardinality at writes

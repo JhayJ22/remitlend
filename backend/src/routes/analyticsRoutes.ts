@@ -2,8 +2,15 @@ import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { requireJwtAuth, requireRoles } from '../middleware/jwtAuth.js';
-import { validateQuery } from '../middleware/validation.js';
+import { validateBody, validateQuery } from '../middleware/validation.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import { analyticsExportRequestSchema } from '../schemas/analyticsExportSchemas.js';
+import {
+  createAnalyticsExport,
+  downloadAnalyticsExport,
+  getAnalyticsExportManifest,
+  getAnalyticsExportVerificationKey,
+} from '../controllers/analyticsExportController.js';
 import { createSwrCacheMiddleware } from '../middleware/swrCacheMiddleware.js';
 import { CacheKeys } from '../utils/cacheKeys.js';
 import { ANALYTICS_BUCKETS, computeProtocolStats, computeExceptionSummary } from '../services/analyticsService.js';
@@ -149,5 +156,142 @@ router.get(
     res.json(summary);
   }),
 );
+
+/**
+ * @swagger
+ * /analytics/reports/exports:
+ *   post:
+ *     summary: Issue a signed, lineage-aware manifest for a regulated analytics report
+ *     description: >
+ *       Generates the canonical report bytes server-side (protocol aggregates,
+ *       settlement exceptions, or the reconciliation discrepancy ledger) and
+ *       returns a signed manifest binding the payload digest, schema version,
+ *       resolved filters, source checkpoints, money units, and redaction
+ *       policy. settlement_exceptions and discrepancy_ledger require the
+ *       admin role. Subject-level identifiers are pseudonymised; amounts stay
+ *       exact integer stroop strings.
+ *     tags: [Analytics]
+ *     security:
+ *       - BearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [reportType]
+ *             properties:
+ *               reportType:
+ *                 type: string
+ *                 enum: [protocol_stats, settlement_exceptions, discrepancy_ledger]
+ *               format:
+ *                 type: string
+ *                 enum: [csv, json]
+ *                 default: csv
+ *               filters:
+ *                 type: object
+ *                 properties:
+ *                   from: { type: string, format: date-time }
+ *                   to: { type: string, format: date-time }
+ *                   bucket: { type: string, enum: [day, week, month] }
+ *                   status: { type: string, enum: [open, resolved] }
+ *                   severity: { type: string, enum: [info, warning, critical] }
+ *     responses:
+ *       201:
+ *         description: Signed manifest plus the canonical payload and download URLs
+ *       400:
+ *         description: Invalid report type, format, or filter window
+ *       401:
+ *         description: Missing JWT
+ *       403:
+ *         description: Report requires the admin role
+ *       503:
+ *         description: Signing key or report/lineage dependencies unavailable
+ */
+router.post(
+  '/reports/exports',
+  protocolStatsRateLimiter,
+  requireJwtAuth,
+  validateBody(analyticsExportRequestSchema),
+  asyncHandler(createAnalyticsExport),
+);
+
+/**
+ * @swagger
+ * /analytics/reports/exports/{manifestId}:
+ *   get:
+ *     summary: Download the exact report bytes sealed by a manifest
+ *     description: >
+ *       Replays the persisted canonical payload for an issued export manifest.
+ *       The response carries the manifest id and the signed manifest in
+ *       URL-encoded X-Export-Manifest headers so the download can be verified
+ *       against the published verification key without a second request.
+ *     tags: [Analytics]
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: manifestId
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Canonical report bytes (CSV or JSON)
+ *       401:
+ *         description: Missing JWT
+ *       403:
+ *         description: Report requires the admin role
+ *       404:
+ *         description: Unknown manifest id
+ */
+router.get(
+  '/reports/exports/:manifestId',
+  requireJwtAuth,
+  asyncHandler(downloadAnalyticsExport),
+);
+
+/**
+ * @swagger
+ * /analytics/reports/exports/{manifestId}/manifest:
+ *   get:
+ *     summary: Fetch the signed manifest for an issued export
+ *     tags: [Analytics]
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: manifestId
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Signed manifest
+ *       401:
+ *         description: Missing JWT
+ *       404:
+ *         description: Unknown manifest id
+ */
+router.get(
+  '/reports/exports/:manifestId/manifest',
+  requireJwtAuth,
+  asyncHandler(getAnalyticsExportManifest),
+);
+
+/**
+ * @swagger
+ * /analytics/reports/verification-key:
+ *   get:
+ *     summary: Public verification key for analytics export manifests
+ *     description: >
+ *       Returns the Ed25519 public key that verifies analytics export manifest
+ *       signatures. Public endpoint; no private signing material is exposed.
+ *     tags: [Analytics]
+ *     responses:
+ *       200:
+ *         description: Verification key
+ *       503:
+ *         description: No valid signing key configured
+ */
+router.get('/reports/verification-key', asyncHandler(getAnalyticsExportVerificationKey));
 
 export default router;

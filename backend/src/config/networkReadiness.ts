@@ -56,13 +56,54 @@ export interface NetworkReadinessResult {
  * Bump `maxApiVersion` on each new versioned-API release and update
  * `minApiVersion` when an older version is retired.
  */
+export const LEGACY_API_SUNSET = process.env.API_LEGACY_SUNSET_ISO ?? '2027-07-31T00:00:00.000Z';
+
 export const SUPPORTED_API_VERSION_MANIFEST = {
   minApiVersion: 1,
   maxApiVersion: 1,
   deprecatedVersions: [] as number[],
+  currentVersion: 'v1',
+  generatedAt: null as string | null, // populated per-response for cache-freshness
+  versions: [
+    {
+      id: 'v1',
+      status: 'current' as const,
+      basePath: '/api/v1',
+      sunsetAt: null,
+      successor: null,
+      deprecated: false,
+    },
+    {
+      id: 'legacy-unversioned',
+      status: 'deprecated' as const,
+      basePath: '/api',
+      sunsetAt: LEGACY_API_SUNSET,
+      successor: '/api/v1',
+      deprecated: true,
+    },
+  ],
+  capabilities: {
+    authentication: { status: 'current' as const, notes: 'JWT/API key auth; scoped keys supported.' },
+    idempotency: { status: 'current' as const, notes: 'Idempotency-Key supported on mutating endpoints.' },
+    rateLimits: { status: 'current' as const, notes: 'Global and route-specific rate limiting enforced.' },
+    webhookVerification: { status: 'current' as const, notes: 'HMAC-signed webhook delivery with verification.' },
+    privacyControls: { status: 'current' as const, notes: 'PII handling, erasure, and redaction controls.' },
+    recovery: { status: 'current' as const, notes: 'Operational recovery/runbook and reconciliation flows.' },
+  },
 } as const;
 
 export type SupportedVersionManifest = typeof SUPPORTED_API_VERSION_MANIFEST;
+
+export function buildApiVersionManifest(now = new Date()) {
+  return {
+    ...SUPPORTED_API_VERSION_MANIFEST,
+    generatedAt: now.toISOString(),
+    cache: {
+      maxAgeSeconds: 300,
+      staleWhileRevalidateSeconds: 60,
+    },
+  };
+}
 
 // ── Contract ID catalogue ────────────────────────────────────────────────────
 

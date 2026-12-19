@@ -243,6 +243,17 @@ export const envSchema = z.object({
   STATEMENT_SIGNING_KEY_ID: optionalString().default('statement-signing-default'),
   STATEMENT_SUBJECT_PEPPER: optionalString(),
 
+  // ── Analytics export manifests (#737) ────────────────────────────────────
+  /** Ed25519 PEM that signs lineage-aware analytics export manifests. */
+  ANALYTICS_EXPORT_SIGNING_PRIVATE_KEY_PEM: optionalString(),
+  ANALYTICS_EXPORT_SIGNING_KEY_ID: optionalString().default(
+    'analytics-export-signing-default' as unknown as never,
+  ),
+  /** Shared salt for requester hashes and subject pseudonyms in exports. */
+  ANALYTICS_EXPORT_PEPPER: optionalString(),
+  /** Hard cap (bytes) on a single persisted analytics export payload. */
+  ANALYTICS_EXPORT_MAX_BYTES: positiveInt(1024).default(2_000_000 as unknown as never),
+
   // ── External services (optional) ─────────────────────────────────────────
   SENTRY_DSN: optionalString(),
 
