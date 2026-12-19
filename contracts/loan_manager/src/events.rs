@@ -48,9 +48,23 @@ pub fn loan_lifecycle_v1(
     );
 }
 
+/// Canonical event schema version for `loan_manager` financial events (#711).
+pub const EVENT_SCHEMA_MAJOR: u32 = 1;
+pub const EVENT_SCHEMA_MINOR: u32 = 0;
+
+/// Publish standardized versioned event schema envelope metadata (#711).
+pub fn emit_envelope_meta(env: &Env, event_name: Symbol) {
+    let topics = (Symbol::new(env, "EventSchemaV1"), event_name);
+    env.events().publish(
+        topics,
+        (EVENT_SCHEMA_MAJOR, EVENT_SCHEMA_MINOR, env.ledger().sequence()),
+    );
+}
+
 pub fn loan_requested(env: &Env, loan_id: u32, borrower: Address, amount: i128) {
     let topics = (Symbol::new(env, "LoanRequested"), loan_id, borrower);
     env.events().publish(topics, amount);
+    emit_envelope_meta(env, Symbol::new(env, "LoanRequested"));
 }
 
 pub fn loan_approved(
@@ -63,6 +77,7 @@ pub fn loan_approved(
     let topics = (Symbol::new(env, "LoanApproved"), loan_id, borrower);
     env.events()
         .publish(topics, (interest_rate_bps, term_ledgers));
+    emit_envelope_meta(env, Symbol::new(env, "LoanApproved"));
 }
 
 pub fn loan_refinanced(

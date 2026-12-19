@@ -4120,3 +4120,63 @@ fn test_mixed_version_cross_contract_upgrade_compatibility() {
     assert_eq!(after_mig.amount, 2_500);
     assert_eq!(after_mig.principal_paid, 250);
 }
+
+#[test]
+fn test_bounded_loan_snapshot_pagination_and_event_schema_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(LoanManager, ());
+    let manager = LoanManagerClient::new(&env, &contract_id);
+    let borrower = Address::generate(&env);
+
+    // Invalid limits rejected.
+    assert_eq!(
+        manager.try_get_loans_snapshot(&0, &0),
+        Err(Ok(LoanError::InvalidConfiguration))
+    );
+    assert_eq!(
+        manager.try_get_loans_snapshot(&0, &(MAX_LOAN_SNAPSHOT_PAGE_SIZE + 1)),
+        Err(Ok(LoanError::InvalidConfiguration))
+    );
+
+    // Seed 3 loans directly to verify deterministic cursor continuation.
+    env.as_contract(&contract_id, || {
+        env.storage().instance().set(&DataKey::LoanCounter, &3u32);
+        for id in 1..=3u32 {
+            let loan = Loan {
+                borrower: borrower.clone(),
+                amount: (id as i128) * 1_000,
+                collateral_amount: 0,
+                principal_paid: 0,
+                interest_paid: 0,
+                accrued_interest: 0,
+                late_fee_paid: 0,
+                accrued_late_fee: 0,
+                interest_rate_bps: 1000,
+                due_date: 100_000,
+                last_interest_ledger: 0,
+                last_late_fee_ledger: 0,
+                status: LoanStatus::Approved,
+                interest_residual: 0,
+                extension_count: 0,
+                term_ledgers: 17_280,
+            };
+            env.storage().persistent().set(&DataKey::Loan(id), &loan);
+        }
+    });
+
+    let p1 = manager.get_loans_snapshot(&0, &2);
+    assert_eq!(p1.total_loans, 3);
+    assert_eq!(p1.items.len(), 2);
+    assert_eq!(p1.items.get(0).unwrap().loan_id, 1);
+    assert_eq!(p1.items.get(1).unwrap().loan_id, 2);
+    assert_eq!(p1.next_cursor, Some(3));
+
+    let p2 = manager.get_loans_snapshot(&3, &2);
+    assert_eq!(p2.items.len(), 1);
+    assert_eq!(p2.items.get(0).unwrap().loan_id, 3);
+    assert_eq!(p2.next_cursor, None);
+
+    assert_eq!(manager.get_event_schema_version(), (1, 0));
+}

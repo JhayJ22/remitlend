@@ -75,6 +75,33 @@ pub enum LoanError {
     TimelockNotElapsed = 32,
 }
 
+/// Maximum page size enforced on bounded loan portfolio snapshot queries (#710).
+pub const MAX_LOAN_SNAPSHOT_PAGE_SIZE: u32 = 50;
+
+/// Compact read-only loan entry returned by bounded indexer snapshots (#710).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoanSnapshotItem {
+    pub loan_id: u32,
+    pub borrower: Address,
+    pub principal_amount: i128,
+    pub principal_paid: i128,
+    pub interest_paid: i128,
+    pub late_fee_paid: i128,
+    pub due_date: u32,
+    pub status: LoanStatus,
+}
+
+/// Bounded paginated snapshot of loans with explicit snapshot ledger and cursor (#710).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoanSnapshotPage {
+    pub snapshot_ledger: u32,
+    pub total_loans: u32,
+    pub next_cursor: Option<u32>,
+    pub items: Vec<LoanSnapshotItem>,
+}
+
 /// Risk parameters that can only change through the propose → wait → execute
 /// timelock.
 #[contracttype]
@@ -3079,6 +3106,67 @@ impl LoanManager {
         }
 
         Ok(defaulted_count)
+    }
+
+    /// Issue #710: Bounded read-only paginated snapshot of loans starting at
+    /// `cursor` (1-based loan ID; `0` is treated as `1`) with `1 <= limit <= 50`.
+    /// Because loan IDs are monotonically allocated, advancing `cursor = next_cursor`
+    /// provides deterministic continuation across ledger updates.
+    pub fn get_loans_snapshot(
+        env: Env,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<LoanSnapshotPage, LoanError> {
+        if limit == 0 || limit > MAX_LOAN_SNAPSHOT_PAGE_SIZE {
+            return Err(LoanError::InvalidConfiguration);
+        }
+        let total_loans: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LoanCounter)
+            .unwrap_or(0);
+        let start = if cursor == 0 { 1 } else { cursor };
+        let mut items: Vec<LoanSnapshotItem> = Vec::new(&env);
+
+        if start <= total_loans {
+            let mut id = start;
+            while id <= total_loans && items.len() < limit {
+                if let Some(loan) =
+                    <migration::LoanMigrations as migration::MigrationHelper>::load_loan(&env, id)
+                {
+                    items.push_back(LoanSnapshotItem {
+                        loan_id: id,
+                        borrower: loan.borrower,
+                        principal_amount: loan.amount,
+                        principal_paid: loan.principal_paid,
+                        interest_paid: loan.interest_paid,
+                        late_fee_paid: loan.late_fee_paid,
+                        due_date: loan.due_date,
+                        status: loan.status,
+                    });
+                }
+                id = id.saturating_add(1);
+            }
+            let next_cursor = if id <= total_loans { Some(id) } else { None };
+            return Ok(LoanSnapshotPage {
+                snapshot_ledger: env.ledger().sequence(),
+                total_loans,
+                next_cursor,
+                items,
+            });
+        }
+
+        Ok(LoanSnapshotPage {
+            snapshot_ledger: env.ledger().sequence(),
+            total_loans,
+            next_cursor: None,
+            items,
+        })
+    }
+
+    /// Issue #711: Return the standardized contract event schema version `(major, minor)`.
+    pub fn get_event_schema_version(_env: Env) -> (u32, u32) {
+        (events::EVENT_SCHEMA_MAJOR, events::EVENT_SCHEMA_MINOR)
     }
 }
 
