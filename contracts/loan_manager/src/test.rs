@@ -4070,3 +4070,53 @@ fn test_malformed_legacy_loan_fails_without_rewriting_storage() {
     });
     assert_eq!(raw_value, Some(123));
 }
+
+#[test]
+fn test_mixed_version_cross_contract_upgrade_compatibility() {
+    use crate::migration::{LoanV1, LEGACY_DEFAULT_TERM_LEDGERS, STORAGE_SCHEMA_VERSION};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let (manager, _nft, _pool, _token, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+
+    // Pre-migration mixed-version state: v1 loan stored alongside v2 contract binary.
+    assert_eq!(manager.get_storage_version(), 1);
+    let legacy = LoanV1 {
+        borrower: borrower.clone(),
+        amount: 2_500,
+        collateral_amount: 500,
+        principal_paid: 250,
+        interest_paid: 25,
+        accrued_interest: 0,
+        late_fee_paid: 0,
+        accrued_late_fee: 0,
+        interest_rate_bps: 1000,
+        due_date: 250_000,
+        last_interest_ledger: 10,
+        last_late_fee_ledger: 10,
+        status: LoanStatus::Approved,
+        interest_residual: 0,
+    };
+    env.as_contract(&manager.address, || {
+        env.storage().persistent().set(&DataKey::Loan(1), &legacy);
+        env.storage().instance().set(&DataKey::LoanCounter, &1u32);
+    });
+
+    // Mixed-version read succeeds seamlessly before migration and preserves exact integer fields.
+    let before_mig = manager.get_loan(&1);
+    assert_eq!(before_mig.amount, 2_500);
+    assert_eq!(before_mig.principal_paid, 250);
+    assert_eq!(before_mig.extension_count, 0);
+    assert_eq!(before_mig.term_ledgers, LEGACY_DEFAULT_TERM_LEDGERS);
+
+    // Executing migrate() advances schema version idempotently without disturbing stored loan data.
+    manager.migrate();
+    assert_eq!(manager.get_storage_version(), STORAGE_SCHEMA_VERSION);
+    manager.migrate();
+    assert_eq!(manager.get_storage_version(), STORAGE_SCHEMA_VERSION);
+
+    let after_mig = manager.get_loan(&1);
+    assert_eq!(after_mig.amount, 2_500);
+    assert_eq!(after_mig.principal_paid, 250);
+}
