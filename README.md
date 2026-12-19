@@ -269,3 +269,8 @@ We w
 
 <!-- handsoff-issue-717 -->
 - #717: contracts: constrain configurable schedules and vector cardinality at writes
+
+## Handsoff notes
+
+<!-- handsoff-issue-674 -->
+- #674: borrowers: compare loan offers on a normalized total-cost basis
