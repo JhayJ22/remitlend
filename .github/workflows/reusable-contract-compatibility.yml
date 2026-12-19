@@ -4,6 +4,10 @@
 #              versioned fixtures (function names, arg order/types,
 #              return shape, events, error codes) against the declared
 #              compatibility baseline. Deterministic; no mainnet creds.
+# Issue #713 – Validate a machine-readable contract capability manifest
+#              (entry points, authorization requirements, storage schema
+#              version, supported features) against the deployment
+#              configuration and fail on mismatch.
 #
 # Validates that the env-var contract IDs are well-formed, present in
 # docs/deployed-contracts.md, that the configured RPC is reachable, and that
@@ -93,3 +97,28 @@ jobs:
           COMPAT_BASELINE_DIR: contracts/compatibility
           COMPAT_ARTIFACTS_DIR: contracts/compatibility/current
           COMPAT_REQUIRE_VERSION_BUMP: "true"
+
+  capability-manifest:
+    name: Contract capability manifest vs deployment config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use Node.js 20
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - name: Validate capability manifest against deployment configuration
+        # Deterministic, offline check: compares the machine-readable
+        # capability manifest (entry points, authorization requirements,
+        # storage schema version, supported features) for each deployed
+        # contract version against the deployment configuration. Any
+        # mismatch fails the job without partial side effects.
+        run: node scripts/check-contract-capability-manifest.mjs
+        env:
+          CAPABILITY_MANIFEST_DIR: contracts/capability-manifest
+          DEPLOYMENT_CONFIG: contracts/deployment-config.json
+          CAPABILITY_FAIL_ON_MISMATCH: "true"
+          LOAN_MANAGER_CONTRACT_ID: ${{ secrets.LOAN_MANAGER_CONTRACT_ID }}
+          LENDING_POOL_CONTRACT_ID: ${{ secrets.LENDING_POOL_CONTRACT_ID }}
+          REMITTANCE_NFT_CONTRACT_ID: ${{ secrets.REMITTANCE_NFT_CONTRACT_ID }}
+          MULTISIG_GOVERNANCE_CONTRACT_ID: ${{ secrets.MULTISIG_GOVERNANCE_CONTRACT_ID }}
