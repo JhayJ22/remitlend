@@ -130,3 +130,49 @@ Fixture schemas are versioned (`schemaVersion`). Adding fields is backward-compa
 ### Validation evidence
 
 Run the sandbox fixture loader against `backend/fixtures/sandbox/` in CI to confirm: successful load, idempotent re-load, rejection of non-synthetic/invalid records, and no external service calls.
+
+## Borrower cash-flow affordability preview
+
+Before submitting a loan application, a borrower can request a **non-binding** repayment-affordability preview computed from user-entered income and obligations. The preview is an estimate only: it never changes eligibility, credit scores, or any authoritative borrower record.
+
+### Supported states
+
+- `draft`: inputs are being collected; nothing is persisted beyond the borrower's own draft.
+- `estimated`: a preview has been computed from user-entered figures and is shown as an estimate.
+- `consented`: the borrower has explicitly consented to share the preview with the lender for review; still non-binding.
+- `rejected`: the preview request was refused (invalid/stale input, missing consent, or failed dependency); no partial financial side effects are written.
+
+### Input constraints
+
+- All financial amounts are **exact integers in minor units** (e.g. cents); floats and strings are rejected.
+- `currency` is an ISO-4217 code; amounts must be non-negative.
+- Income and obligation entries must be non-empty and reference a supported cadence; unknown cadences are rejected with `400`.
+- A preview request carries an `inputVersion`; a request whose `inputVersion` is older than the borrower's current draft is rejected as **stale** with `409` and no side effects.
+
+### Estimates vs. verified facts
+
+Every preview response labels each figure as `estimated` (user-entered) or `verified` (sourced from authoritative records). Estimates are never presented as verified facts, and the UI must surface the assumption that the preview is non-binding and does not affect eligibility or credit scores.
+
+### Authorization and consent
+
+- Preview requests require an authenticated borrower session scoped to that borrower; cross-borrower access is rejected with `403`.
+- Sharing a preview with a lender (`consented` state) requires explicit borrower consent; without it the request is rejected and no preview is shared.
+- Consent is recorded as an explicit, auditable event; the preview itself remains non-binding.
+
+### Failure behavior
+
+- Invalid, stale, or unauthorized requests are rejected atomically with **no partial financial side effects** and no persisted preview state.
+- Repeated identical requests are idempotent: the same `inputVersion` returns the same preview without duplicating records.
+- Dependency failures (e.g. unavailable income-source lookup) fail fast with a descriptive error and leave no partial state.
+
+### Source-of-truth semantics
+
+The database remains the source of truth for verified facts. Preview estimates are derived, clearly labeled, and never override authoritative borrower, eligibility, or credit data.
+
+### Compatibility and migration
+
+This capability is additive. No existing public or stored schema is changed; preview drafts and consent events are new, versioned records. Existing clients that do not request a preview are unaffected.
+
+### Validation
+
+Automated coverage exercises the successful preview path, integer-minor-unit and cadence boundaries, stale `inputVersion` rejection, retry/idempotency of repeated requests, cross-borrower access control, missing-consent rejection, and dependency failures during preview assembly.
