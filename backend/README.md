@@ -42,6 +42,51 @@ Cursor tokens are opaque and versioned internally; the wire format is not a publ
 ### Validation
 
 Automated coverage exercises the successful paginated path, limit boundaries, tampered/expired/cross-account cursors, retry/idempotency of repeated cursor use, and dependency failures during export assembly.
+
+## Consent-based recurring transfer instructions
+
+Recurring transfer instructions let a user define a standing instruction to send a fixed amount to a beneficiary on a schedule. Instructions are **never** executed automatically: each due occurrence requires a fresh, user-authorized transfer intent before any transfer is submitted.
+
+### Supported states
+
+- `active`: instruction is live and may produce due occurrences.
+- `paused`: instruction is suspended; no occurrences are due while paused. May be resumed to `active`.
+- `revoked`: terminal state; the instruction can no longer be edited, resumed, or executed.
+
+Allowed transitions: `active -> paused`, `paused -> active`, `active -> revoked`, `paused -> revoked`. Any other transition (including edits or execution against `revoked`, or execution against `paused`) is rejected.
+
+### Input constraints
+
+- `amountMinor`: exact integer in minor units (e.g. cents); must be a positive integer. Floats and strings are rejected.
+- `currency`: ISO-4217 code; must match the funding account currency.
+- `beneficiaryId`: must reference an existing, verified beneficiary owned by the same user.
+- `schedule`: explicit cadence (`daily`, `weekly`, `monthly`) with an anchor date; occurrences are computed deterministically from the anchor.
+- `consent`: an explicit consent record (id, granted timestamp, scope) is required at creation and is stored with the instruction. Editing amount, beneficiary, or schedule requires a fresh consent record.
+
+### Authorization and consent
+
+- All lifecycle actions (create, edit, pause, resume, revoke) require an authenticated user session and ownership of the instruction.
+- Submitting a transfer for a due occurrence requires a **fresh user-authorized intent** (a short-lived, single-use authorization bound to the instruction id, occurrence id, amount, currency, and beneficiary). A stored consent record alone never authorizes submission.
+- Intents are single-use and expire; replayed, expired, or mismatched intents are rejected.
+
+### Failure behavior
+
+- Invalid or stale actions (bad state transition, stale/expired intent, mismatched amount or beneficiary, revoked instruction) are rejected atomically with **no partial financial side effects**: no transfer is created and no instruction state is mutated.
+- Execution is idempotent per occurrence: retrying with the same occurrence id and a valid fresh intent does not create a duplicate transfer.
+- Dependency failures (e.g. beneficiary lookup or ledger submission unavailable) fail fast and leave the instruction and occurrence state unchanged.
+
+### Source-of-truth semantics
+
+The database remains the source of truth for instruction state, consent records, and occurrence status. Financial amounts are stored and compared as exact integer minor units end to end (API, events, persistence, UI).
+
+### Compatibility and migration
+
+This capability is additive. New tables/fields for instructions, consent records, and occurrences are introduced; existing remittance and transfer records are unchanged. API and event payloads use the same state names and integer-unit amounts as persistence and UI. No breaking changes to existing endpoints; clients that do not use recurring instructions are unaffected.
+
+### Validation
+
+Automated coverage exercises the successful create/edit/pause/resume/revoke lifecycle, state-transition boundaries, integer-amount validation, consent and fresh-intent enforcement, stale/replayed intent rejection, idempotent retry per occurrence, access-control (cross-user) attempts, and dependency failures during submission.
+
 ## Sandbox fixtures (deterministic API integration tests)
 
 Synthetic fixtures live under `backend/fixtures/sandbox/` and are intended for local and CI integration tests only. They contain **no production data** and load **without external services** (no network, chain, or third-party calls).
