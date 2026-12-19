@@ -1,5 +1,52 @@
-use crate::RiskParam;
-use soroban_sdk::{symbol_short, Address, Env, String, Symbol};
+use crate::{Loan, LoanStatus, RiskParam};
+use soroban_sdk::{contracttype, symbol_short, Address, Env, String, Symbol};
+
+pub const LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION: u32 = 1;
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct LoanLifecycleEventV1 {
+    pub schema_version: u32,
+    pub action: Symbol,
+    pub loan_id: u32,
+    pub borrower: Address,
+    pub status: LoanStatus,
+    pub amount: i128,
+    pub principal_paid: i128,
+    pub interest_paid: i128,
+    pub late_fee_paid: i128,
+    pub accrued_interest: i128,
+    pub accrued_late_fee: i128,
+    pub collateral_amount: i128,
+    pub ledger_sequence: u32,
+}
+
+pub fn loan_lifecycle_v1(
+    env: &Env,
+    action: Symbol,
+    loan_id: u32,
+    loan: &Loan,
+    amount: i128,
+) {
+    env.events().publish(
+        (Symbol::new(env, "LoanLifecycleV1"), loan_id),
+        LoanLifecycleEventV1 {
+            schema_version: LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION,
+            action,
+            loan_id,
+            borrower: loan.borrower.clone(),
+            status: loan.status.clone(),
+            amount,
+            principal_paid: loan.principal_paid,
+            interest_paid: loan.interest_paid,
+            late_fee_paid: loan.late_fee_paid,
+            accrued_interest: loan.accrued_interest,
+            accrued_late_fee: loan.accrued_late_fee,
+            collateral_amount: loan.collateral_amount,
+            ledger_sequence: env.ledger().sequence(),
+        },
+    );
+}
 
 pub fn loan_requested(env: &Env, loan_id: u32, borrower: Address, amount: i128) {
     let topics = (Symbol::new(env, "LoanRequested"), loan_id, borrower);

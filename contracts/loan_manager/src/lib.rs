@@ -1216,6 +1216,13 @@ impl LoanManager {
         Self::bump_instance_ttl(&env);
 
         events::loan_requested(&env, loan_counter, borrower.clone(), amount);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "requested"),
+            loan_counter,
+            &loan,
+            amount,
+        );
         Ok(loan_counter)
     }
 
@@ -1302,6 +1309,13 @@ impl LoanManager {
             loan.term_ledgers,
         );
         events::loan_approved_by_admin(&env, admin, loan_id, borrower);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "approved"),
+            loan_id,
+            &loan,
+            transfer_amount,
+        );
 
         Ok(())
     }
@@ -1511,6 +1525,18 @@ impl LoanManager {
             events::loan_repaid(&env, borrower, loan_id, amount);
         }
 
+        let mut lifecycle_loan = loan.clone();
+        if completed {
+            lifecycle_loan.collateral_amount = 0;
+        }
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "repaid"),
+            loan_id,
+            &lifecycle_loan,
+            amount,
+        );
+
         Ok(())
     }
 
@@ -1585,6 +1611,13 @@ impl LoanManager {
         Self::bump_persistent_ttl(&env, &loan_key);
 
         events::collateral_deposited(&env, loan.borrower.clone(), loan_id, updated_collateral);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "collateral_deposited"),
+            loan_id,
+            &loan,
+            amount,
+        );
 
         Ok(())
     }
@@ -1602,8 +1635,20 @@ impl LoanManager {
             return Err(LoanError::LoanNotRepaid);
         }
 
+        let released_amount = loan.collateral_amount;
         Self::release_collateral_internal(&env, loan_id, &loan.borrower);
-        events::collateral_released(&env, loan.borrower, loan_id);
+        if released_amount > 0 {
+            events::collateral_released(&env, loan.borrower.clone(), loan_id);
+            let mut released_loan = loan;
+            released_loan.collateral_amount = 0;
+            events::loan_lifecycle_v1(
+                &env,
+                Symbol::new(&env, "collateral_released"),
+                loan_id,
+                &released_loan,
+                released_amount,
+            );
+        }
 
         Ok(())
     }
@@ -1788,11 +1833,18 @@ impl LoanManager {
         events::loan_liquidated(
             &env,
             loan_id,
-            loan.borrower,
+            loan.borrower.clone(),
             liquidator,
             debt_repaid,
             liquidator_bonus,
             borrower_refund,
+        );
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "liquidated"),
+            loan_id,
+            &loan,
+            debt_repaid,
         );
 
         Ok(())
@@ -1849,6 +1901,13 @@ impl LoanManager {
             events::collateral_returned(&env, borrower.clone(), loan_id, collateral_to_release);
         }
         events::loan_cancelled(&env, borrower, loan_id);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "cancelled"),
+            loan_id,
+            &loan,
+            collateral_to_release,
+        );
 
         Ok(())
     }
@@ -1896,6 +1955,13 @@ impl LoanManager {
             );
         }
         events::loan_rejected(&env, loan_id, reason);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "rejected"),
+            loan_id,
+            &loan,
+            collateral_to_release,
+        );
 
         Ok(())
     }
@@ -1914,7 +1980,7 @@ impl LoanManager {
             .ok_or(LoanError::LoanNotFound)?;
         Self::bump_persistent_ttl(&env, &loan_key);
 
-        match loan.status {
+        match &loan.status {
             LoanStatus::Repaid | LoanStatus::Cancelled | LoanStatus::Rejected => {}
             _ => return Err(LoanError::LoanNotPurgable),
         }
@@ -1931,11 +1997,20 @@ impl LoanManager {
         // Cancelled and Rejected loans still hold a borrower loan count
         // (they are never decremented by cancel_loan / reject_loan), so
         // clean it up here.
-        if matches!(loan.status, LoanStatus::Cancelled | LoanStatus::Rejected) {
+        if matches!(&loan.status, LoanStatus::Cancelled | LoanStatus::Rejected) {
             Self::decrement_borrower_loan_count(&env, &loan.borrower);
         }
 
         events::loan_purged(&env, loan_id);
+        let mut purged_loan = loan.clone();
+        purged_loan.collateral_amount = 0;
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "purged"),
+            loan_id,
+            &purged_loan,
+            0,
+        );
         Ok(())
     }
 
@@ -2134,6 +2209,13 @@ impl LoanManager {
         Self::bump_persistent_ttl(&env, &loan_key);
 
         events::loan_refinanced(&env, loan_id, loan.borrower.clone(), new_amount, new_term);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "refinanced"),
+            loan_id,
+            &loan,
+            new_amount,
+        );
 
         Ok(())
     }
@@ -2801,6 +2883,14 @@ impl LoanManager {
         nft_client.record_default(&loan.borrower, &Some(env.current_contract_address()));
 
         events::loan_defaulted(&env, loan_id, loan.borrower.clone());
+        loan.collateral_amount = 0;
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "defaulted"),
+            loan_id,
+            &loan,
+            0,
+        );
         Ok(())
     }
 
@@ -2916,6 +3006,13 @@ impl LoanManager {
             extension_fee,
             loan.extension_count,
         );
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "extended"),
+            loan_id,
+            &loan,
+            extension_fee,
+        );
 
         Ok(())
     }
@@ -2968,6 +3065,14 @@ impl LoanManager {
             nft_client.record_default(&loan.borrower, &Some(env.current_contract_address()));
 
             events::loan_defaulted(&env, loan_id, loan.borrower.clone());
+            loan.collateral_amount = 0;
+            events::loan_lifecycle_v1(
+                &env,
+                Symbol::new(&env, "defaulted"),
+                loan_id,
+                &loan,
+                0,
+            );
             defaulted_count = defaulted_count
                 .checked_add(1)
                 .expect("defaulted count overflow");
