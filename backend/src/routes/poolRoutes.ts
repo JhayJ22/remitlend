@@ -19,9 +19,15 @@ import { validate, validateBody } from '../middleware/validation.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
 import { addressParamSchema } from '../schemas/stellarSchemas.js';
 import {
+  getDepositorLiquidityForecastEndpoint,
+  compareDepositorLiquidityForecastEndpoint,
+  getDepositorYieldAttributionEndpoint,
+} from '../controllers/lenderForecastAndAttributionController.js';
+import {
   buildPoolTransactionSchema,
   emergencyWithdrawSchema,
   getDepositorYieldHistorySchema,
+  compareLiquidityForecastSchema,
   submitTxSchema,
 } from '../schemas/poolSchemas.js';
 
@@ -365,6 +371,37 @@ router.post(
  *       401:
  *         description: Missing or invalid Bearer token
  */
+router.get(
+  '/depositor/:address/liquidity-forecast',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  getDepositorLiquidityForecastEndpoint,
+);
+
+router.post(
+  '/depositor/:address/liquidity-forecast/compare',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  validateBody(compareLiquidityForecastSchema),
+  compareDepositorLiquidityForecastEndpoint,
+);
+
+router.get(
+  '/depositor/:address/yield-attribution',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  getDepositorYieldAttributionEndpoint,
+);
+
 router.post(
   '/submit',
   requireJwtAuth,

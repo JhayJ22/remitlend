@@ -33,6 +33,8 @@ import { selectWalletAddress, useWalletStore } from "../../stores/useWalletStore
 import { useSSE } from "../../hooks/useSSE";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { GlossaryTerm } from "../../components/glossary/GlossaryTerm";
+import { LiquidityForecastPanel } from "../../components/lender/LiquidityForecastPanel";
+import { YieldAttributionPanel } from "../../components/lender/YieldAttributionPanel";
 import {
   buildAmountHelperText,
   getPrecisionError,
@@ -550,6 +552,14 @@ export function LendPageClient() {
             <YieldEarningsChart data={chartData} />
           )}
         </section>
+      </ErrorBoundary>
+
+      <ErrorBoundary scope="liquidity forecast" variant="section">
+        <LiquidityForecastPanel depositorAddress={address ?? undefined} />
+      </ErrorBoundary>
+
+      <ErrorBoundary scope="yield attribution" variant="section">
+        <YieldAttributionPanel depositorAddress={address ?? undefined} />
       </ErrorBoundary>
     </main>
   );

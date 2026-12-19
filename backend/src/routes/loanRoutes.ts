@@ -24,6 +24,11 @@ import { validate, validateBody, validateParams, validateQuery } from '../middle
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
 import { borrowerParamSchema } from '../schemas/stellarSchemas.js';
 import {
+  getBorrowerLoanArchiveEndpoint,
+  previewBorrowerRepaymentSchedulesEndpoint,
+  acceptBorrowerRepaymentScheduleEndpoint,
+} from '../controllers/borrowerArchiveAndScheduleController.js';
+import {
   previewAmortizationSchema,
   requestLoanSchema,
   repayLoanSchema,
@@ -35,6 +40,9 @@ import {
   extendLoanSchema,
   liquidateLoanSchema,
   borrowerLoansQuerySchema,
+  borrowerLoanArchiveQuerySchema,
+  schedulePreviewRequestSchema,
+  schedulePreviewAcceptSchema,
 } from '../schemas/loanSchemas.js';
 
 import { buildCancelLoanTx } from '../controllers/loanController.js';
@@ -259,6 +267,36 @@ router.get(
  *       404:
  *         description: Loan not found
  */
+router.get(
+  '/borrower/:borrower/archive',
+  requireJwtAuth,
+  requireScopes('read:loans'),
+  requireWalletOwnership,
+  validate(borrowerParamSchema),
+  validateQuery(borrowerLoanArchiveQuerySchema),
+  getBorrowerLoanArchiveEndpoint,
+);
+
+router.post(
+  '/:loanId/schedule-previews',
+  requireJwtAuth,
+  requireScopes('read:loans'),
+  requireLoanOwner,
+  validateParams(repayLoanParamsSchema),
+  validateBody(schedulePreviewRequestSchema),
+  previewBorrowerRepaymentSchedulesEndpoint,
+);
+
+router.post(
+  '/:loanId/schedule-previews/accept',
+  requireJwtAuth,
+  requireScopes('write:loans'),
+  requireLoanOwner,
+  validateParams(repayLoanParamsSchema),
+  validateBody(schedulePreviewAcceptSchema),
+  acceptBorrowerRepaymentScheduleEndpoint,
+);
+
 router.get(
   '/:loanId',
   requireJwtAuth,

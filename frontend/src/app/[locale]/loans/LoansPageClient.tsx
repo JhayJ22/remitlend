@@ -12,6 +12,7 @@ import { useWalletStore, selectWalletAddress } from "../../stores/useWalletStore
 import { useTranslations, useLocale } from "next-intl";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { PrintButton } from "../../components/ui/PrintButton";
+import { LoanArchivePanel } from "../../components/borrower/LoanArchivePanel";
 
 const PAGE_SIZE = 20;
 
@@ -247,6 +248,10 @@ export function LoansPageClient() {
             />
           )}
         </div>
+      </ErrorBoundary>
+
+      <ErrorBoundary scope="closed loan archive" variant="section">
+        <LoanArchivePanel borrowerAddress={address ?? undefined} />
       </ErrorBoundary>
     </section>
   );
