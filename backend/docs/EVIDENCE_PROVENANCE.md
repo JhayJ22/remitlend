@@ -184,52 +184,66 @@ balances; a mismatch is a hard failure, not a silent overwrite.
 - A report freezes `cutoff_at` (UTC timestamp) and `cutoff_checkpoint`
   (ledger/sequence watermark). Both are required and immutable once signed.
 - Inputs are the provenance rows with `ingested_at <= cutoff_at` and
-  `verification_result IN ('verified','provisional')`. `rejected` and
-  `quarantined` rows are excluded from balances but listed as unresolved
-  discrepancies.
-- A stale action (cutoff earlier than the last signed report for the period,
-  or a checkpoint behind the current indexer watermark) is rejected with
-  `409 Conflict` and **no partial financial side effects**.
+  `verification_result IN ('verified','provisional')`.
 
-### Authorization and consent
+---
 
-- Generating, signing, and voiding reports requires an **admin JWT**
-  (`/admin/reconciliation-reports/*`), matching the read-only provenance
-  endpoints above.
-- Signing additionally requires the `INTERNAL_SIGNING_SECRET` key version
-  recorded in `signing_key_id`; verification uses the same HMAC scheme as
-  `row_hmac` so a rotated key can still verify historical reports.
-- No public write endpoint exists; external callers cannot fabricate or sign
-  reports.
+## Borrower document vault with scoped sharing (issue #671)
+
+Borrowers control a private vault of supporting documents (income proof,
+identity, collateral, etc.). Documents are classified, replaceable, and shared
+only through purpose-specific consent and short-lived access grants. Every
+grant lifecycle event is recorded in an auditable access history.
+
+### Supported document states
+
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `uploaded` | Stored, awaiting classification | → `classified`, `revoked` |
+| `classified` | Tagged with a document type and purpose | → `replaced`, `revoked` |
+| `replaced` | Superseded by a newer version; retained for audit | terminal |
+| `revoked` | Borrower withdrew the document; no further access | terminal |
+
+Replacing a document creates a new version and marks the prior version
+`replaced`; it never mutates the original bytes. Revoking is terminal and
+immediately invalidates any outstanding grants for that document.
+
+### Input constraints
+
+- Document type must be one of the supported classifications; unknown types
+  are rejected with a validation error and no partial write.
+- Uploads are bounded by size and MIME allow-list; oversized or disallowed
+  files are rejected before persistence.
+- A replacement must reference an existing, non-revoked document owned by the
+  same borrower; stale or cross-borrower replacements are rejected.
+- Financial amounts referenced in document metadata are stored as exact
+  integer minor units, never floats.
+
+### Consent and short-lived access grants
+
+- Sharing requires an explicit, purpose-specific consent record naming the
+  document, the recipient (lender/reviewer), and the stated purpose.
+- Each consent issues a short-lived access grant with an expiry; grants are
+  single-purpose and cannot be widened after issuance.
+- Expired, revoked, or mismatched-purpose grants are rejected without side
+  effects. Grant issuance and revocation are idempotent on their request key.
+
+### Auditable access history
+
+Every access and grant lifecycle event (grant issued, grant used, grant
+expired, grant revoked, document replaced, document revoked) is appended to an
+immutable access-history log bound to the document and borrower. History rows
+are append-only and never store raw document bytes.
 
 ### Failure behavior
 
-- Invalid state transitions, stale cutoffs, and checkpoint mismatches fail
-  atomically before any report row is written.
-- Regeneration from the same checkpoint is idempotent: an existing `signed`
-  report for the same `(period, cutoff_checkpoint)` is returned unchanged.
-- Dependency failures (provenance query, signing key unavailable) surface as
-  errors with no partial report persisted.
+Invalid, stale, or unauthorized actions (wrong borrower, expired grant,
+revoked document, unknown classification) are rejected atomically: no partial
+state change and no financial side effect. Dependency failures (storage or
+history write) roll back the whole operation.
 
-### Exact integer amounts
+### Compatibility and migration
 
-All balances, adjustments, and discrepancy deltas are stored and reported in
-**exact integer minor units** (no floating point). Rounding, if any, is
-explicit and recorded in the report's `assumptions` field so the UI can show
-it to operators.
-
-### Consistency and compatibility
-
-- API, event, persistence, and UI representations share the same report
-  state enum and integer-unit amounts.
-- Stored schema changes are additive and reversible via migration; existing
-  provenance rows are unaffected.
-- The UI surfaces the frozen cutoff, checkpoint, signing key id, and any
-  unresolved discrepancies so assumptions are explicit to the operator.
-
-### Validation evidence
-
-Focused tests cover: successful signed report generation, rerun from the same
-checkpoint producing identical balances, stale-cutoff rejection with no side
-effects, invalid state transition rejection, admin-only access control, and
-dependency-failure handling.
+New vault tables and the access-history log are additive; existing provenance
+rows and reconciliation reports are unaffected. The migration is reversible
+via `down`, and no existing public schema is altered.

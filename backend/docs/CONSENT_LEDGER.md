@@ -69,6 +69,7 @@ Downstream jobs query this view, never the raw table, to get the current status.
 | `remittance_analytics` | `remittance_history`, `wallet_address` | (future) |
 | `marketing_communications` | `contact_info` | notification service |
 | `third_party_sharing` | `credit_score`, `loan_history`, `remittance_history` | (future) |
+| `document_vault_sharing` | `supporting_documents` | document vault access grants |
 
 Adding a new purpose requires:
 1. Extending the `CHECK` constraint in a new migration.
@@ -165,6 +166,67 @@ numeric `MAJOR.MINOR` tuples:
 Every state transition writes two records:
 1. A new row in `consent_ledger` (the durable source of truth).
 2. A row in `audit_logs` (actor, `CONSENT_GRANTED` / `CONSENT_REVOKED`, target, detail JSON).
+
+---
+
+## Borrower document vault (issue #671)
+
+Borrowers own a document vault: they upload, classify, replace, and revoke access
+to supporting documents. Sharing is purpose-specific and time-boxed, and every
+grant/access event is auditable.
+
+### Document states
+
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `active` | Current version, visible to the borrower and to holders of a valid grant | `replaced`, `revoked` |
+| `replaced` | Superseded by a newer version; retained for audit, never served | terminal |
+| `revoked` | Borrower withdrew the document; never served | terminal |
+
+Replacement creates a new version row and marks the prior row `replaced` in the same
+transaction — no partial state is persisted if either write fails.
+
+### Input constraints
+
+- `classification` is a bounded enum (e.g. `identity`, `income`, `collateral`, `other`).
+- Uploads are validated for MIME type and size before persistence; rejected uploads
+  leave no document row and no stored blob.
+- `purpose` must be a supported consent purpose (`document_vault_sharing`).
+- Grant TTL is short-lived and bounded (e.g. ≤ 15 minutes); expired grants are never
+  honoured and are reported as `expired` in history.
+
+### Authorization & consent
+
+- Only the owning borrower may upload, classify, replace, or revoke a document.
+- Sharing a document requires an active `document_vault_sharing` consent grant
+  (see the consent ledger above) plus an explicit, purpose-specific access grant.
+- Access grants are scoped to a single document version and a single purpose; they
+  cannot be widened or reused across purposes.
+- Revoking a grant or the underlying consent takes effect immediately; in-flight
+  reads that have not yet been served are rejected.
+
+### Failure behavior
+
+- Invalid classification, unsupported MIME type, oversized upload, or stale/expired
+  grant → rejected with a 4xx and no partial writes.
+- Replacing or revoking an already-terminal document → `409`.
+- Accessing a document without a valid grant → `403`, recorded in access history.
+- All state changes are idempotent via the `Idempotency-Key` header, matching the
+  consent ledger contract.
+
+### Auditable access history
+
+Every lifecycle event is appended to an access-history log: `uploaded`, `classified`,
+`replaced`, `revoked`, `grant_created`, `grant_revoked`, `grant_expired`, and
+`accessed` (with actor, purpose, document version, and timestamp). History is
+append-only and queryable by the borrower and by internal auditors.
+
+### Compatibility & migration
+
+Document vault tables, the access-history log, and the `document_vault_sharing`
+consent purpose are purely additive. The new purpose requires extending the
+`consent_ledger` `CHECK` constraint in a new migration; existing rows and the
+`consent_effective` view are unaffected. No existing API contracts change.
 
 ---
 
