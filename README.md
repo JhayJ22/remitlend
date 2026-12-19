@@ -269,3 +269,8 @@ We w
 
 <!-- handsoff-issue-717 -->
 - #717: contracts: constrain configurable schedules and vector cardinality at writes
+
+## Handsoff notes
+
+<!-- handsoff-issue-676 -->
+- #676: borrowers: expose a payoff quote with a ledger-time validity window
