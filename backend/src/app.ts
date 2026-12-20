@@ -17,6 +17,8 @@ import poolRoutes from './routes/poolRoutes.js';
 import indexerRoutes from './routes/indexerRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
 import analyticsRoutes from './routes/analyticsRoutes.js';
+import dataQualityRoutes from './routes/dataQualityRoutes.js';
+import proofReviewRoutes from './routes/proofReviewRoutes.js';
 import authRoutes from './routes/authRoutes.js';
 import userRoutes from './routes/userRoutes.js';
 import notificationsRoutes from './routes/notificationsRoutes.js';
@@ -27,6 +29,7 @@ import statementRoutes from './routes/statementRoutes.js';
 import orphanedTxRoutes from './routes/orphanedTxRoutes.js';
 import { registerStatusRoutes } from './routes/statusRoutes.js';
 import internalRoutes from './routes/internalRoutes.js';
+import partnerSubmissionRoutes from './routes/partnerSubmissionRoutes.js';
 import { requireApiKey } from './middleware/auth.js';
 import { globalRateLimiter } from './middleware/rateLimiter.js';
 import { errorHandler } from './middleware/errorHandler.js';
@@ -50,6 +53,7 @@ import logger from './utils/logger.js';
 import {
   checkNetworkReadiness,
   SUPPORTED_API_VERSION_MANIFEST,
+  buildApiVersionManifest,
 } from './config/networkReadiness.js';
 import {
   setupConnectionLeakDetection,
@@ -234,8 +238,19 @@ app.get('/version', (_req: Request, res: Response) => {
       remittanceNft: process.env.REMITTANCE_NFT_CONTRACT_ID ?? 'unknown',
       multisigGovernance: process.env.MULTISIG_GOVERNANCE_CONTRACT_ID ?? 'unknown',
     },
-    supportedVersions: SUPPORTED_API_VERSION_MANIFEST,
+    supportedVersions: buildApiVersionManifest(),
   });
+});
+
+/**
+ * GET /api/v1/meta/versions
+ *
+ * Machine-readable API version/capability manifest (issue #725).
+ * Public, cacheable for a short TTL; never advertises deprecated functionality as current.
+ */
+app.get('/api/v1/meta/versions', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
+  res.json(buildApiVersionManifest());
 });
 
 /**
@@ -276,7 +291,7 @@ app.get(
       healthy: result.healthy,
       durationMs: result.durationMs,
       issues: result.issues,
-      versions: SUPPORTED_API_VERSION_MANIFEST,
+      versions: buildApiVersionManifest(),
     };
 
     res.status(result.ready ? 200 : 503).json(body);
@@ -530,6 +545,8 @@ app.use('/api/pool', poolRoutes);
 app.use('/api/indexer', indexerRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/analytics', analyticsRoutes);
+app.use('/api/admin/data-quality', dataQualityRoutes);
+app.use('/api/admin/proof-review', proofReviewRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/events', eventRoutes);
@@ -547,6 +564,8 @@ app.use('/api/v1/loans', loanRoutes);
 app.use('/api/v1/indexer', indexerRoutes);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/analytics', analyticsRoutes);
+app.use('/api/v1/admin/data-quality', dataQualityRoutes);
+app.use('/api/v1/admin/proof-review', proofReviewRoutes);
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/remittances', remittanceRoutes);
 app.use('/api/v1/transactions', transactionRoutes);
@@ -563,6 +582,9 @@ app.use('/api/v1/users', userRoutes);
 
 // Internal service-to-service routes (HMAC-signed only)
 app.use('/api/internal', internalRoutes);
+
+// High-value partner submission routes (JWT + HMAC partner signing)
+app.use('/api/v1/partner', partnerSubmissionRoutes);
 
 mountSwaggerDocs(app);
 

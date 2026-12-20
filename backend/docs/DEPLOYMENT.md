@@ -7,7 +7,7 @@ following fields:
 
 | Field       | Type   | Description                                                                 |
 |-------------|--------|-----------------------------------------------------------------------------|
-| `level`     | string | Log level (`debug`, `info`, `warn`, `error`).                                 |
+| `level`     | string | Log level (`debug`, `info`, `warn`, `error`).                               |
 | `timestamp` | string | ISO-8601 timestamp of when the log line was emitted.                        |
 | `requestId` | string | Correlation ID for the originating HTTP request (omitted outside a request).|
 | `traceId`   | string | Distributed trace ID when a trace context is active (omitted otherwise).    |
@@ -74,3 +74,125 @@ consumers.
 - Removing or renaming fields, changing types, or altering error shapes is a breaking
   change and requires a major version bump plus migration guidance here.
 - Consumers pinning a major version receive only backward-compatible updates.
+## Dependency-Specific SLOs and Error Budgets
+
+An overall API availability target hides whether failures originate in PostgreSQL, Redis,
+Stellar RPC, or an external provider. The objectives below are defined per dependency and
+per user-visible financial journey so that teams can attribute failures and bound retry
+behavior. Thresholds are derived from measured production baselines and the existing
+capacity budgets (see the capacity planning notes); they are not arbitrary targets and
+must be re-baselined whenever the measured baseline shifts materially.
+
+### SLI / SLO definitions
+
+Each SLO names its event source, denominator, window, owner, and excluded maintenance
+conditions. Latency is measured at the backend boundary; correctness/finality is measured
+against the authoritative ledger or chain state.
+
+| SLO | Journey | SLI (event source) | Denominator | Window | Target | Owner | Excluded maintenance |
+|-----|---------|--------------------|-------------|--------|--------|-------|----------------------|
+| Read availability | Critical read journeys (balance, transaction history, account state) | Successful reads / total read requests (`http_request_duration_seconds` + `http_requests_total` at the API boundary) | All read requests excluding client 4xx | 30d rolling | 99.9% | Backend on-call | Planned deploys, dependency maintenance windows |
+| Read latency | Critical read journeys | Reads completing under the measured p95 baseline (`http_request_duration_seconds_bucket`) | All successful reads | 30d rolling | p95 within baseline | Backend on-call | Planned deploys, dependency maintenance windows |
+| Mutation correctness/finality | Financial mutations (transfers, approvals, contract calls) | Mutations reaching confirmed finality / total accepted mutations (`mutation_finality_total` reconciled against ledger/chain state) | All accepted mutations | 30d rolling | 99.95% | Backend on-call + Ledger owner | Planned deploys, chain maintenance windows |
+| Mutation latency | Financial mutations | Mutations confirmed under the measured p95 baseline (`mutation_duration_seconds_bucket`) | All accepted mutations | 30d rolling | p95 within baseline | Backend on-call | Planned deploys, chain maintenance windows |
+| PostgreSQL availability | All journeys | Successful DB operations / total DB operations (`pg_query_duration_seconds` + `pg_query_errors_total`) | All DB operations | 30d rolling | 99.95% | Data platform on-call | Planned DB maintenance, failover drills |
+| Redis availability | Caching, rate limiting, idempotency | Successful Redis operations / total Redis operations (`redis_command_duration_seconds` + `redis_command_errors_total`) | All Redis operations | 30d rolling | 99.9% | Data platform on-call | Planned Redis maintenance |
+| Stellar RPC availability | Chain reads and submissions | Successful RPC calls / total RPC calls (`stellar_rpc_duration_seconds` + `stellar_rpc_errors_total`) | All RPC calls | 30d rolling | 99.9% | Integrations on-call | Stellar network maintenance, RPC provider maintenance |
+| External provider availability | Provider-backed journeys (webhooks, notifications, KYC) | Successful provider calls / total provider calls (`provider_call_duration_seconds` + `provider_call_errors_total`) | All provider calls | 30d rolling | 99.5% | Integrations on-call | Provider-declared maintenance windows |
+
+### Error budgets
+
+Error budgets distinguish **user-visible failure** from **recoverable internal retry**:
+
+- **User-visible failure** consumes the error budget. It is any request or mutation that
+  returns an error to the caller, fails to reach finality, or produces an incorrect result
+  after all bounded retries are exhausted.
+- **Recoverable internal retry** does **not** consume the error budget. It is a transient
+  dependency error that is retried within the bounded retry policy and ultimately succeeds.
+  Retries are tracked separately (`*_retry_total`) so retry storms remain observable without
+  masking real failures.
+
+Retry behavior is bounded per dependency and per mutation. No automated retry, alert, or
+remediation path may repeat a financial mutation; mutations are idempotent and any replay
+must be an explicit, operator-initiated action.
+
+### Alerts and escalation
+
+Alerts are emitted with actionable dependency context (dependency name, affected journey,
+current burn rate against the error budget, and the failing event source) and route to the
+owners named above. Escalation ownership follows the on-call rotation for the owning team,
+with the Ledger owner paged for mutation finality breaches and the Data platform on-call
+paged for PostgreSQL/Redis availability breaches.
+
+### Breach review
+
+An SLO breach (error budget exhausted or burn rate above the alert threshold) triggers a
+documented change/reliability review. The review records the dependency, the affected
+journey, the contributing failures versus recoverable retries, and any change or capacity
+adjustment required. No automated action may repeat a financial mutation as part of
+remediation.
+
+### Verification
+
+Metric queries for each SLO are validated against synthetic success/failure data, and at
+least one dependency outage (e.g. Redis or Stellar RPC) is exercised in the
+fault-injection suite to confirm that user-visible failures consume the error budget while
+recoverable retries do not.
+## Webhook Consumer Conformance Kit
+
+Operators and partner integrators can certify a webhook consumer without sending real
+financial events. The kit ships signed sample events, replay cases, retry scenarios,
+key-rotation overlap windows, and the expected acknowledgement for each case.
+
+### Running the kit
+
+```bash
+# Verify a consumer endpoint against the full conformance suite
+npm run webhook:conformance -- --endpoint https://consumer.example.com/webhooks --secret "$WEBHOOK_SIGNING_SECRET"
+
+# Run a single scenario (e.g. replay, retry, key-rotation)
+npm run webhook:conformance -- --endpoint https://consumer.example.com/webhooks --scenario key-rotation-overlap
+```
+
+The kit only emits synthetic, clearly-marked sample events (`eventType` prefixed with
+`conformance.`). It never dispatches real financial events and never mutates ledger or
+balance state.
+
+### Supported states and input constraints
+
+| State                | Meaning                                                                 |
+|----------------------|-------------------------------------------------------------------------|
+| `delivered`          | Event accepted by the consumer with a `2xx` acknowledgement.            |
+| `retry_pending`      | Consumer returned `5xx`/timeout; the dispatcher will retry.             |
+| `dead_lettered`      | Retries exhausted; event is parked for manual inspection.               |
+| `replayed`           | A previously delivered event was re-sent with the same `eventId`.       |
+
+- All monetary amounts in sample events are exact integer minor units (no floats).
+- `eventId` is the idempotency key; consumers must deduplicate on it.
+- Signatures use the `X-Webhook-Signature` header (`t=<timestamp>,v1=<hmac>`).
+- Requests with a timestamp older than the configured tolerance (default 5 minutes) are
+  rejected as stale and must not produce partial side effects.
+
+### Authorization and consent
+
+- Conformance runs require a scoped API token with `webhooks:conformance` permission.
+- The signing secret is supplied by the operator; the kit never persists or logs it.
+- Consumers must verify the signature before acting on any event; unsigned or
+  invalidly-signed events are rejected with `401` and no state change.
+
+### Failure behavior
+
+- Invalid or stale signatures are rejected without partial financial side effects.
+- Retryable failures (`5xx`, timeouts) are retried with exponential backoff; the
+  expected acknowledgement for each retry case is documented in the fixture.
+- During key rotation, both the previous and current signing keys are accepted for the
+  overlap window; events signed with an expired key are rejected.
+- Non-retryable failures (`4xx` other than `429`) are not retried and are reported as
+  conformance failures.
+
+### Compatibility and migration
+
+The conformance kit is additive and does not change the public webhook payload schema.
+Existing consumers continue to receive the same event envelope; the kit only adds
+synthetic `conformance.*` event types and a new `webhooks:conformance` permission scope.
+No stored schema migration is required.

@@ -73,6 +73,7 @@ within budget.
 | `DataKey::Threshold` | `u32` | 4 | Instance | `initialize`, `update_signers` |
 | `DataKey::Proposal(u32)` | `Proposal` | ~192 | Persistent | `propose`, `approve`, `execute` |
 | `DataKey::ProposalCounter` | `u32` | 4 | Instance | `propose` |
+| `HistoryKey::AdminTransfer(u32)` | `ProposalHistoryRecord` | ~2 KB | Persistent | admin-transfer finalize, cancel, expiry, sweep |
 
 **Estimated total persistent footprint:** ~0.2 MB at 1k proposals — within
 budget.

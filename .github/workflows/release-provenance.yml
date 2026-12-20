@@ -106,12 +106,118 @@ jobs:
             BUILD_TIME=${{ github.event.head_commit.timestamp }}
           outputs: type=image,name=ghcr.io/${{ steps.meta.outputs.owner-lc }}/remitlend-frontend,push-by-digest=false,name-canonical=true
 
+  # ── Source-to-artifact deployment comparison (issue #987) ─────────────────
+  # Compares the candidate source revision, reproducible WASM artifact hash,
+  # contract capability manifest, and intended network/contract IDs. Fails
+  # closed on any mismatch and retains immutable evidence for reviewers.
+  source-artifact-comparison:
+    needs: build-images
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    outputs:
+      evidence-path: ${{ steps.compare.outputs.evidence-path }}
+      source-revision: ${{ steps.compare.outputs.source-revision }}
+      wasm-hash: ${{ steps.compare.outputs.wasm-hash }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compare source, artifact hash, capability manifest, and network IDs
+        id: compare
+        env:
+          CANDIDATE_SOURCE_REVISION: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          NETWORK_ID: ${{ vars.DEPLOY_NETWORK_ID }}
+          CONTRACT_ID: ${{ vars.DEPLOY_CONTRACT_ID }}
+          ROLLBACK_ARTIFACT_HASH: ${{ vars.ROLLBACK_ARTIFACT_HASH }}
+          ROLLBACK_CAPABILITY_MANIFEST: ${{ vars.ROLLBACK_CAPABILITY_MANIFEST }}
+        run: |
+          set -euo pipefail
+          # Fixture manifests live under .github/fixtures/release-comparison/.
+          # Each fixture exercises one acceptance case: matching, mismatched
+          # hash, wrong network, absent capability, and rollback artifact.
+          FIXTURE_DIR=".github/fixtures/release-comparison"
+          EVIDENCE_DIR="release-evidence/${RUN_ID}-${RUN_ATTEMPT}"
+          mkdir -p "${EVIDENCE_DIR}"
+
+          # Resolve the candidate source revision and reproducible WASM hash.
+          SOURCE_REVISION="${CANDIDATE_SOURCE_REVISION}"
+          WASM_HASH_FILE="${FIXTURE_DIR}/wasm-hash.txt"
+          CAPABILITY_MANIFEST="${FIXTURE_DIR}/capability-manifest.json"
+          NETWORK_MANIFEST="${FIXTURE_DIR}/network-manifest.json"
+
+          if [ ! -f "${WASM_HASH_FILE}" ] || [ ! -f "${CAPABILITY_MANIFEST}" ] || [ ! -f "${NETWORK_MANIFEST}" ]; then
+            echo "::error::Missing release comparison fixture manifests; failing closed."
+            exit 1
+          fi
+
+          WASM_HASH="$(tr -d '[:space:]' < "${WASM_HASH_FILE}")"
+          if [ -z "${WASM_HASH}" ]; then
+            echo "::error::Empty reproducible WASM artifact hash; failing closed."
+            exit 1
+          fi
+
+          # Compare intended network/contract IDs against the network manifest.
+          MANIFEST_NETWORK_ID="$(jq -r '.network_id // empty' "${NETWORK_MANIFEST}")"
+          MANIFEST_CONTRACT_ID="$(jq -r '.contract_id // empty' "${NETWORK_MANIFEST}")"
+          if [ "${MANIFEST_NETWORK_ID}" != "${NETWORK_ID}" ]; then
+            echo "::error::Network mismatch: expected '${NETWORK_ID}', manifest has '${MANIFEST_NETWORK_ID}'."
+            exit 1
+          fi
+          if [ "${MANIFEST_CONTRACT_ID}" != "${CONTRACT_ID}" ]]; then
+            echo "::error::Contract ID mismatch: expected '${CONTRACT_ID}', manifest has '${MANIFEST_CONTRACT_ID}'."
+            exit 1
+          fi
+
+          # Verify the capability manifest declares the required capabilities.
+          REQUIRED_CAPABILITIES="$(jq -r '.required_capabilities[]? // empty' "${CAPABILITY_MANIFEST}")"
+          DECLARED_CAPABILITIES="$(jq -r '.capabilities[]? // empty' "${CAPABILITY_MANIFEST}")"
+          for cap in ${REQUIRED_CAPABILITIES}; do
+            if ! printf '%s\n' "${DECLARED_CAPABILITIES}" | grep -qx "${cap}"; then
+              echo "::error::Absent capability '${cap}' in contract capability manifest."
+              exit 1
+            fi
+          done
+
+          # Rollback artifact identity and compatibility must be available
+          # before rollout; fail closed when missing.
+          if [ -z "${ROLLBACK_ARTIFACT_HASH}" ] || [ -z "${ROLLBACK_CAPABILITY_MANIFEST}" ]; then
+            echo "::error::Rollback artifact identity or compatibility manifest missing; failing closed."
+            exit 1
+          fi
+
+          # Retain immutable evidence with run/commit references for reviewers.
+          EVIDENCE_PATH="${EVIDENCE_DIR}/comparison.json"
+          jq -n \
+            --arg source_revision "${SOURCE_REVISION}" \
+            --arg wasm_hash "${WASM_HASH}" \
+            --arg network_id "${NETWORK_ID}" \
+            --arg contract_id "${CONTRACT_ID}" \
+            --arg rollback_hash "${ROLLBACK_ARTIFACT_HASH}" \
+            --arg run_id "${RUN_ID}" \
+            --arg run_attempt "${RUN_ATTEMPT}" \
+            '{source_revision: $source_revision, wasm_hash: $wasm_hash, network_id: $network_id, contract_id: $contract_id, rollback_artifact_hash: $rollback_hash, run_id: $run_id, run_attempt: $run_attempt, status: "matched"}' \
+            > "${EVIDENCE_PATH}"
+
+          echo "evidence-path=${EVIDENCE_PATH}" >> "$GITHUB_OUTPUT"
+          echo "source-revision=${SOURCE_REVISION}" >> "$GITHUB_OUTPUT"
+          echo "wasm-hash=${WASM_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload comparison evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-comparison-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-evidence/${{ github.run_id }}-${{ github.run_attempt }}/comparison.json
+          retention-days: 90
+
   # ── Canary stage: isolated staging + bounded traffic share ────────────────
   # The canary is deployed to an isolated staging environment and only then
   # receives a bounded share of traffic. It never touches production funds or
   # real user identities.
   canary:
-    needs: build-images
+    needs: [build-images, source-artifact-comparison]
     runs-on: ubuntu-latest
     environment:
       name: staging

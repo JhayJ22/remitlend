@@ -272,6 +272,34 @@ subscriber can correlate the call with the event that caused it.
 
 ---
 
+## Issued credentials
+
+**Source of truth:** `backend/src/services/apiKeyService.ts`,
+`backend/migrations/1814000000000_credential-lifecycle.js`, and
+`backend/migrations/1809000000000_api-keys.js`.
+
+```
+requested ──► approved ──► suspended ──► approved
+                 │             │
+                 ├──► rotated  └──► revoked
+                 └──► revoked
+```
+
+| State | Meaning | Behaviour |
+| --- | --- | --- |
+| `requested` | Approval request with no secret material. | Cannot authenticate; expires if not approved before `expires_at`. |
+| `approved` | Active least-privilege credential. | Accepted only for its configured audience; every authentication reads authoritative database state. |
+| `suspended` | Temporarily disabled by the owner. | Rejected immediately; `approved` restores access after review. |
+| `rotated` | Superseded during a bounded overlap window. | Accepted only until `overlap_until`, so replicas/workers converge before hard revocation. |
+| `revoked` | Terminal revocation. | Rejected consistently by every replica; repeated revoke is idempotent. |
+
+Each transition writes `credential_state_events` and an audit-log entry in the
+same transaction as the `api_keys` update. Audience mismatches, expired
+credentials, suspended credentials, and stale rotated credentials are rejected
+with `401` before any route handler can produce a financial side effect.
+
+---
+
 ## Indexer and checkpoints
 
 **Source of truth:** `backend/src/services/eventIndexer.ts`,
@@ -399,3 +427,20 @@ Any change to a state above requires updating this document **and** the owning
 code in the same pull request; the documentation test enforces it.
 
 delivery never mutates `status`.
+
+---
+
+## Remittance Corridor, Canonical Proof, Freshness & Conflict Review States (#660, #661, #662, #664)
+
+- **Corridor catalog (`corridor_catalog_entries.status`)**: `active` | `deprecated` | `retired`
+  - **Provider availability (`provider_status`)**: `available` | `degraded` | `unavailable`
+- **Canonical proof verification (`canonical_proof_records.verification_status`)**: `verified` | `provisional` | `unverified` | `rejected` | `conflicted`
+- **Evidence freshness (`freshness_status` / `freshness_outcome`)**:
+  - `fresh` -> `accept`
+  - `stale` -> `reject` | `downgrade_to_provisional` | `require_review` (per `source_type` policy)
+  - `invalid_future_timestamp` -> `reject`
+- **Proof conflict review queue (`proof_conflict_cases.status`)**:
+  - `open` -> `in_review` | `escalated` | `resolved_accepted` | `resolved_rejected`
+  - `in_review` -> `escalated` | `resolved_accepted` | `resolved_rejected`
+  - `escalated` -> `in_review` | `resolved_accepted` | `resolved_rejected`
+  - `resolved_accepted`, `resolved_rejected` are terminal (no further transitions permitted).

@@ -148,49 +148,11 @@ endpoints (`/batch/:batchId`, `.../verify`, `.../complete`, `.../rollback`,
 - **Migration `1809000000001_encryption-key-separation`** is additive: it adds
   `data_class` (default `pii`, with a `CHECK` constraint) to `pii_encrypted_fields`
   and `key_rotation_batch`, adds class-scoped indexes, and creates
-  `kek_revocations` (unique `kek_id` for idempotent revocation). No existing
-  column is renamed, removed, or re-typed; no existing row becomes unreadable.
-- **Backward-compatible defaults**: unset per-class KEK env vars fall back to
-  the legacy `PII_KEK_*` values, so deployments that have not configured
-  per-class keys keep working unchanged (single shared KEK).
-- **Rollout**: deploy the migration → (optional) set per-class KEK env vars →
-  existing and new ciphertext classify correctly. To separate a class, set its
-  `*_KEK_ID`/`*_KEK_KEY` to distinct material; new writes for that class use the
-  new KEK, and a class-scoped rotation re-wraps existing rows of that class.
-- **Rollback**: the migration `down` drops the added table/columns/indexes.
-  Revocation rows and rotation-batch metadata are the only data removed; no
-  ciphertext is touched.
-
-## Validation evidence
-
-Reproducible, automated coverage (run from `backend/`):
-
-```bash
-# Classification, per-class KEK resolution, access roles, revocation (fail-closed + DB-failure)
-npm test -- --runTestsByPath src/services/__tests__/encryptionKeyDomains.test.ts
-
-# Per-class round-trip, cross-class isolation, backward-compat single KEK, revocation fails closed for one class only
-npm test -- --runTestsByPath src/services/__tests__/piiCryptoClassification.test.ts
-
-# Class-scoped rotation, retry/backoff, verification, real rollback, resume, concurrency
-npm test -- --runTestsByPath src/services/__tests__/keyRotationService.test.ts
-```
-
-What each suite proves against the issue's acceptance criteria:
-- **Successful path**: round-trip encrypt/decrypt per class; class-scoped
-  rotation completes; verification passes.
-- **Boundary**: noop rotation, empty/short values, corrupted wrapped DEK
-  (`DecryptionError`), revoked-KEK rejection, max-retry exhaustion.
-- **Retry / idempotency**: transient KMS retry with backoff; resumable
-  checkpoints; no double state transitions.
-- **Access control**: per-class `canDecryptClass`/`assertCanDecrypt`;
-  financial/credential/audit mutually exclusive to different principals.
-- **Dependency failure**: revocation persists in-memory even when the DB write
-  fails (fail-closed in-process); KMS unreachable → typed `KMS*Error`.
-
-End-to-end (requires a migrated Postgres; opt-in, skipped in CI):
-
-```bash
-INTEGRATION_TESTS=true DATABASE_URL=postgres://... npm test -- \
-  --runTestsByPath src/__tests__/integration/keyRotation.integration.test.ts
-```
+  `kek_revocations`. Existing rows default to `pii`, so no backfill is required
+  and no ciphertext is rewritten.
+- **Rollback**: dropping the added columns/tables restores the pre-#846 shape;
+  ciphertext written under per-class KEKs remains readable as long as the
+  corresponding `*_KEK_*` env vars stay configured.
+- **Operational note**: configure all four `*_KEK_ID`/`*_KEK_KEY` pairs before
+  enabling class-scoped rotation; leaving a class unset keeps it on the shared
+  legacy KEK and therefore outside the isolation guarantee.

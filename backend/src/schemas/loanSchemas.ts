@@ -97,3 +97,28 @@ export const borrowerLoansQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional(),
   cursor: z.string().optional(),
 });
+
+export const borrowerLoanArchiveQuerySchema = z.object({
+  status: z.enum(['repaid', 'defaulted', 'liquidated', 'cancelled', 'all']).optional(),
+  q: z.string().max(128).optional(),
+  from: isoDateString.optional(),
+  to: isoDateString.optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  cursor: z.string().optional(),
+});
+
+export const schedulePreviewRequestSchema = z.object({
+  alternatives: z
+    .array(z.enum(['STANDARD_MONTHLY', 'BIWEEKLY_ACCELERATED', 'EXTENDED_TERM']))
+    .min(1)
+    .max(3)
+    .optional(),
+});
+
+export const schedulePreviewAcceptSchema = z.object({
+  previewId: z.string().min(1, 'previewId is required'),
+  selectedAlternative: z.enum(['STANDARD_MONTHLY', 'BIWEEKLY_ACCELERATED', 'EXTENDED_TERM']),
+  termsDigest: z.string().regex(/^[a-f0-9]{64}$/i, 'termsDigest must be a 64-char hex digest'),
+  explicitlyAccepted: z.boolean(),
+  idempotencyKey: z.string().min(1).max(128).optional(),
+});

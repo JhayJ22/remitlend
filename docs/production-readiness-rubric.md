@@ -314,6 +314,30 @@ Reviewed by: @handle — YYYY-MM-DD
 
 ---
 
+## Executable Runtime Controls Checklist
+
+The runtime checklist turns the integration requirements into machine-readable
+per-requirement results. It covers authentication, idempotency, rate limits,
+webhook verification, privacy, and recovery.
+
+Run it locally or in CI:
+
+```bash
+cd backend
+npm run check:runtime-controls
+```
+
+The command prints JSON with `overall` (`pass`, `warn`, or `fail`) and one entry
+per requirement containing `status`, non-secret `evidence`, and an actionable
+`action`. It exits with status `1` when any requirement fails.
+
+The same evaluator is exposed via
+`GET /api/v1/admin/controls/checklist` for authenticated operators. Responses
+are `Cache-Control: no-store` so a stale report cannot be served after a
+configuration change.
+
+---
+
 ## Threat Model Notes
 
 | Threat | Relevant Dimension |

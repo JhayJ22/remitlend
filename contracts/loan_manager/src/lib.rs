@@ -75,6 +75,33 @@ pub enum LoanError {
     TimelockNotElapsed = 32,
 }
 
+/// Maximum page size enforced on bounded loan portfolio snapshot queries (#710).
+pub const MAX_LOAN_SNAPSHOT_PAGE_SIZE: u32 = 50;
+
+/// Compact read-only loan entry returned by bounded indexer snapshots (#710).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoanSnapshotItem {
+    pub loan_id: u32,
+    pub borrower: Address,
+    pub principal_amount: i128,
+    pub principal_paid: i128,
+    pub interest_paid: i128,
+    pub late_fee_paid: i128,
+    pub due_date: u32,
+    pub status: LoanStatus,
+}
+
+/// Bounded paginated snapshot of loans with explicit snapshot ledger and cursor (#710).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoanSnapshotPage {
+    pub snapshot_ledger: u32,
+    pub total_loans: u32,
+    pub next_cursor: Option<u32>,
+    pub items: Vec<LoanSnapshotItem>,
+}
+
 /// Risk parameters that can only change through the propose → wait → execute
 /// timelock.
 #[contracttype]
@@ -1216,6 +1243,13 @@ impl LoanManager {
         Self::bump_instance_ttl(&env);
 
         events::loan_requested(&env, loan_counter, borrower.clone(), amount);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "requested"),
+            loan_counter,
+            &loan,
+            amount,
+        );
         Ok(loan_counter)
     }
 
@@ -1302,6 +1336,13 @@ impl LoanManager {
             loan.term_ledgers,
         );
         events::loan_approved_by_admin(&env, admin, loan_id, borrower);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "approved"),
+            loan_id,
+            &loan,
+            transfer_amount,
+        );
 
         Ok(())
     }
@@ -1511,6 +1552,18 @@ impl LoanManager {
             events::loan_repaid(&env, borrower, loan_id, amount);
         }
 
+        let mut lifecycle_loan = loan.clone();
+        if completed {
+            lifecycle_loan.collateral_amount = 0;
+        }
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "repaid"),
+            loan_id,
+            &lifecycle_loan,
+            amount,
+        );
+
         Ok(())
     }
 
@@ -1585,6 +1638,13 @@ impl LoanManager {
         Self::bump_persistent_ttl(&env, &loan_key);
 
         events::collateral_deposited(&env, loan.borrower.clone(), loan_id, updated_collateral);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "collateral_deposited"),
+            loan_id,
+            &loan,
+            amount,
+        );
 
         Ok(())
     }
@@ -1602,8 +1662,20 @@ impl LoanManager {
             return Err(LoanError::LoanNotRepaid);
         }
 
+        let released_amount = loan.collateral_amount;
         Self::release_collateral_internal(&env, loan_id, &loan.borrower);
-        events::collateral_released(&env, loan.borrower, loan_id);
+        if released_amount > 0 {
+            events::collateral_released(&env, loan.borrower.clone(), loan_id);
+            let mut released_loan = loan;
+            released_loan.collateral_amount = 0;
+            events::loan_lifecycle_v1(
+                &env,
+                Symbol::new(&env, "collateral_released"),
+                loan_id,
+                &released_loan,
+                released_amount,
+            );
+        }
 
         Ok(())
     }
@@ -1788,11 +1860,18 @@ impl LoanManager {
         events::loan_liquidated(
             &env,
             loan_id,
-            loan.borrower,
+            loan.borrower.clone(),
             liquidator,
             debt_repaid,
             liquidator_bonus,
             borrower_refund,
+        );
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "liquidated"),
+            loan_id,
+            &loan,
+            debt_repaid,
         );
 
         Ok(())
@@ -1849,6 +1928,13 @@ impl LoanManager {
             events::collateral_returned(&env, borrower.clone(), loan_id, collateral_to_release);
         }
         events::loan_cancelled(&env, borrower, loan_id);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "cancelled"),
+            loan_id,
+            &loan,
+            collateral_to_release,
+        );
 
         Ok(())
     }
@@ -1896,6 +1982,13 @@ impl LoanManager {
             );
         }
         events::loan_rejected(&env, loan_id, reason);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "rejected"),
+            loan_id,
+            &loan,
+            collateral_to_release,
+        );
 
         Ok(())
     }
@@ -1914,7 +2007,7 @@ impl LoanManager {
             .ok_or(LoanError::LoanNotFound)?;
         Self::bump_persistent_ttl(&env, &loan_key);
 
-        match loan.status {
+        match &loan.status {
             LoanStatus::Repaid | LoanStatus::Cancelled | LoanStatus::Rejected => {}
             _ => return Err(LoanError::LoanNotPurgable),
         }
@@ -1931,11 +2024,20 @@ impl LoanManager {
         // Cancelled and Rejected loans still hold a borrower loan count
         // (they are never decremented by cancel_loan / reject_loan), so
         // clean it up here.
-        if matches!(loan.status, LoanStatus::Cancelled | LoanStatus::Rejected) {
+        if matches!(&loan.status, LoanStatus::Cancelled | LoanStatus::Rejected) {
             Self::decrement_borrower_loan_count(&env, &loan.borrower);
         }
 
         events::loan_purged(&env, loan_id);
+        let mut purged_loan = loan.clone();
+        purged_loan.collateral_amount = 0;
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "purged"),
+            loan_id,
+            &purged_loan,
+            0,
+        );
         Ok(())
     }
 
@@ -2134,6 +2236,13 @@ impl LoanManager {
         Self::bump_persistent_ttl(&env, &loan_key);
 
         events::loan_refinanced(&env, loan_id, loan.borrower.clone(), new_amount, new_term);
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "refinanced"),
+            loan_id,
+            &loan,
+            new_amount,
+        );
 
         Ok(())
     }
@@ -2801,6 +2910,14 @@ impl LoanManager {
         nft_client.record_default(&loan.borrower, &Some(env.current_contract_address()));
 
         events::loan_defaulted(&env, loan_id, loan.borrower.clone());
+        loan.collateral_amount = 0;
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "defaulted"),
+            loan_id,
+            &loan,
+            0,
+        );
         Ok(())
     }
 
@@ -2916,6 +3033,13 @@ impl LoanManager {
             extension_fee,
             loan.extension_count,
         );
+        events::loan_lifecycle_v1(
+            &env,
+            Symbol::new(&env, "extended"),
+            loan_id,
+            &loan,
+            extension_fee,
+        );
 
         Ok(())
     }
@@ -2968,12 +3092,81 @@ impl LoanManager {
             nft_client.record_default(&loan.borrower, &Some(env.current_contract_address()));
 
             events::loan_defaulted(&env, loan_id, loan.borrower.clone());
+            loan.collateral_amount = 0;
+            events::loan_lifecycle_v1(
+                &env,
+                Symbol::new(&env, "defaulted"),
+                loan_id,
+                &loan,
+                0,
+            );
             defaulted_count = defaulted_count
                 .checked_add(1)
                 .expect("defaulted count overflow");
         }
 
         Ok(defaulted_count)
+    }
+
+    /// Issue #710: Bounded read-only paginated snapshot of loans starting at
+    /// `cursor` (1-based loan ID; `0` is treated as `1`) with `1 <= limit <= 50`.
+    /// Because loan IDs are monotonically allocated, advancing `cursor = next_cursor`
+    /// provides deterministic continuation across ledger updates.
+    pub fn get_loans_snapshot(
+        env: Env,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<LoanSnapshotPage, LoanError> {
+        if limit == 0 || limit > MAX_LOAN_SNAPSHOT_PAGE_SIZE {
+            return Err(LoanError::InvalidConfiguration);
+        }
+        let total_loans: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LoanCounter)
+            .unwrap_or(0);
+        let start = if cursor == 0 { 1 } else { cursor };
+        let mut items: Vec<LoanSnapshotItem> = Vec::new(&env);
+
+        if start <= total_loans {
+            let mut id = start;
+            while id <= total_loans && items.len() < limit {
+                if let Some(loan) =
+                    <migration::LoanMigrations as migration::MigrationHelper>::load_loan(&env, id)
+                {
+                    items.push_back(LoanSnapshotItem {
+                        loan_id: id,
+                        borrower: loan.borrower,
+                        principal_amount: loan.amount,
+                        principal_paid: loan.principal_paid,
+                        interest_paid: loan.interest_paid,
+                        late_fee_paid: loan.late_fee_paid,
+                        due_date: loan.due_date,
+                        status: loan.status,
+                    });
+                }
+                id = id.saturating_add(1);
+            }
+            let next_cursor = if id <= total_loans { Some(id) } else { None };
+            return Ok(LoanSnapshotPage {
+                snapshot_ledger: env.ledger().sequence(),
+                total_loans,
+                next_cursor,
+                items,
+            });
+        }
+
+        Ok(LoanSnapshotPage {
+            snapshot_ledger: env.ledger().sequence(),
+            total_loans,
+            next_cursor: None,
+            items,
+        })
+    }
+
+    /// Issue #711: Return the standardized contract event schema version `(major, minor)`.
+    pub fn get_event_schema_version(_env: Env) -> (u32, u32) {
+        (events::EVENT_SCHEMA_MAJOR, events::EVENT_SCHEMA_MINOR)
     }
 }
 
