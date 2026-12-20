@@ -572,6 +572,3 @@ export function getErrorDefinition(code: string) {
     docsUrl: metadata.documentationUrl,
   };
 }
-/** @deprecated Use getErrorMetadata instead. Alias kept for backward compatibility. */
-/** @deprecated Use getErrorMetadata instead. */
-export const getErrorDefinition = getErrorMetadata;
