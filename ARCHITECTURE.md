@@ -1,171 +1,51 @@
 # Architecture
 
-This document describes the high-level architecture of the project and the
-contracts that connect its boundaries. It is the authoritative reference for
-cross-cutting design decisions.
+## Borrowers: Hardship Request Workflow (#675)
 
-## Overview
-
-The system is composed of a frontend application, a backend API, and shared
-contracts. The frontend renders core account journeys (balances, transaction
-details, transfers) against authoritative backend data. Money is always carried
-as exact integer minor units; the frontend never performs floating-point money
-math.
-
-## Frontend
-
-### Core account journeys
-
-Core journeys are:
-
-- Account overview and balances
-- Transaction list and transaction details
-- Transfer review and confirmation
-
-These journeys must remain usable on constrained connections. Optional,
-nonessential content may be deferred, but transaction details, security and
-authorization checks, and stale-data warnings are never removed.
-
-### Low-bandwidth rendering
-
-The frontend exposes a supported connection state model for core journeys:
-
-| State        | Meaning                                                        |
-| ------------ | -------------------------------------------------------------- |
-| `normal`     | Full rendering; all assets and optional content are loaded.    |
-| `constrained`| Reduced assets; optional content is deferred or lazy-loaded.    |
-| `offline`    | No network; cached data is shown with an explicit stale warning.|
-
-Detection uses the browser's `navigator.connection` hints (effective type,
-save-data) where available, falling back to `normal` when unsupported. The
-state is advisory: it changes what is rendered, never what is authorized.
-
-#### Rendering rules
-
-- **Always rendered** in every state: transaction details (amount in exact
-  minor units, currency, counterparty, timestamp, status), security and
-  authorization checks, and explicit stale-data warnings when data may be
-  outdated.
-- **Deferred when `constrained` or `offline`**: decorative images, secondary
-  widgets, and noncritical supplementary data. Deferred content must not block
-  the core journey.
-- **`offline`**: only cached data is shown, and it is always accompanied by a
-  user-visible stale-data warning. Actions that require authoritative state
-  (e.g. submitting a transfer) are disabled and rejected client-side.
-
-#### Failure behavior
-
-- Invalid or stale actions are rejected before any request is sent, so no
-  partial financial side effects occur.
-- When a request fails due to connectivity, the UI surfaces the failure and
-  keeps the last known data visible with a stale warning; it does not silently
-  retry financial mutations.
-- Authorization and consent requirements are unchanged by connection state;
-  constrained rendering never bypasses security checks.
-
-## Backend API
-
-- Money is represented as integer minor units with an explicit currency code.
-- Mutating endpoints are idempotent via client-supplied idempotency keys.
-- Stale or invalid mutations are rejected with a typed error and produce no
-  partial financial side effects.
-
-## Compatibility and migration
-
-Low-bandwidth rendering is a frontend-only concern and introduces no public
-API, event, or persistence schema changes. No migration is required. Clients
-that do not support connection hints simply operate in `normal` state.
-
-## Validation
-
-Focused automated coverage exercises the successful path plus boundary,
-retry/idempotency, access-control, and dependency-failure cases for the core
-journeys, including constrained and offline rendering states.
-contracts that govern cross-cutting capabilities. It is the authoritative
-reference for state machines, authorization rules, and audit requirements.
-
-## Analytics: Governed Data-Access Request Workflow
-
-Sensitive analytical datasets are accessed only through a governed request
-workflow. The workflow is auditable end to end: every state transition is
-recorded with actor, timestamp, reason, and dataset scope, and expired grants
-are removed automatically.
+### Purpose
+Allow a borrower to request hardship assistance, attach a reason and supporting information, track review states, and communicate clearly that a request does **not** modify contractual obligations until it is approved.
 
 ### Supported states
+Hardship requests move through an explicit, auditable state machine:
 
-| State       | Meaning                                                        |
-| ----------- | -------------------------------------------------------------- |
-| `requested` | Requester submitted a purpose, dataset scope, and expiry.       |
-| `approved`  | A designated approver accepted the request.                    |
-| `granted`   | Access was provisioned by the grantor/system.                   |
-| `denied`    | An approver rejected the request.                               |
-| `revoked`   | A previously granted access was withdrawn.                      |
-| `expired`   | A granted access passed its expiry and was removed.             |
+| State | Meaning | Allowed transitions |
+| --- | --- | --- |
+| `draft` | Borrower is composing the request; not yet submitted. | `submitted`, `cancelled` |
+| `submitted` | Borrower has submitted the request for review. | `under_review`, `cancelled` |
+| `under_review` | Reviewer is evaluating the request. | `approved`, `rejected`, `cancelled` |
+| `approved` | Request approved; linked loan state may be updated. | `closed` |
+| `rejected` | Request denied; no loan state change. | `closed` |
+| `cancelled` | Borrower withdrew the request before a decision. | `closed` |
+| `closed` | Terminal state; no further transitions. | — |
 
-Allowed transitions:
-
-- `requested -> approved | denied`
-- `approved -> granted`
-- `granted -> revoked | expired`
-
-Any other transition (including re-approving a `denied` request, granting an
-unapproved request, or acting on an `expired`/`revoked` grant) is rejected as
-invalid or stale. Rejections are atomic: no partial grant, revocation, or
-financial side effect is applied.
+Invalid or stale transitions (e.g. acting on a request already in a terminal state, or a reviewer acting on a request that is not `under_review`) are rejected with a conflict error and produce **no** partial financial or loan-state side effects.
 
 ### Input constraints
-
-A request is valid only when all of the following hold:
-
-- **Stated purpose** is present and non-empty.
-- **Dataset scope** is a minimal, explicit selection (no wildcard/all-datasets
-  grants).
-- **Expiry** is bounded: it must be in the future and within the configured
-  maximum grant window.
-- **Approver** is designated and is distinct from the requester.
-
-Invalid input is rejected at submission time with a validation error; nothing
-is persisted.
+- `reason`: required, non-empty, bounded length (e.g. 1–2000 chars).
+- `supporting_information`: optional attachments/metadata; validated for type and size before persistence.
+- Financial amounts (if any) are represented in **exact integer minor units**; no floating point.
+- Requests are scoped to a single loan and borrower; mismatched loan/borrower references are rejected.
 
 ### Authorization and consent
+- Only the owning borrower may create, submit, or cancel their own hardship request.
+- Only authorized reviewers may move a request to `under_review`, `approved`, or `rejected`.
+- Submitting a request records explicit borrower consent/acknowledgement that the request does not alter contractual obligations until approved.
+- Access-control failures return authorization errors without mutating state.
 
-- Only authorized approvers may move a request to `approved` or `denied`.
-- Only the grantor or the system may move `approved -> granted`.
-- A requester cannot approve or grant their own request (no self-approval).
-- Revocation requires an authorized actor and a recorded reason.
+### Failure behavior and idempotency
+- All state transitions are validated against the current persisted state; stale actions are rejected.
+- Transitions are idempotent on retry where a client supplies an idempotency key; duplicate submissions do not create duplicate requests or side effects.
+- Dependency failures (e.g. persistence or downstream loan-state update) roll back atomically so no partial financial side effects occur.
 
-### Audit log
+### Consistency and compatibility
+- API, event, persistence, and UI representations share the same state enum and field names.
+- The loan state is only updated on the `approved` transition; until then the UI and API explicitly state that contractual obligations are unchanged.
+- Any stored schema additions (new hardship request records/fields) are additive and backward compatible; existing loan records are unaffected until approval. Migration implications are documented alongside the schema change.
 
-Every `granted`, `revoked`, and `expired` transition appends an immutable audit
-record containing:
-
-- actor (requester, approver, grantor, or `system` for expiry)
-- timestamp
-- reason
-- dataset scope
-- resulting state
-
-Audit records are append-only and are the source of truth for access history.
-
-### Expiry
-
-A scheduled job (or equivalent system actor) transitions `granted` requests
-whose expiry has passed to `expired`, removes the underlying permission, and
-writes an audit record with actor `system`. Expiry is idempotent: re-running the
-job on an already-expired grant is a no-op.
-
-### Compatibility and migration
-
-This workflow introduces new persisted records (requests and audit entries).
-Existing access grants are treated as legacy and are not retroactively
-re-validated; they are migrated to `granted` records with a recorded migration
-reason and their existing expiry. Public API representations expose the state
-enum above; adding new states is a backward-compatible change, while removing
-or renaming states requires a versioned migration.
-
-### Validation
-
-Focused automated coverage should exercise the successful path plus boundary
-cases (expiry bounds, empty purpose, wildcard scope), retry/idempotency (expiry
-job re-runs), access control (self-approval, unauthorized approver), and
-dependency failure (audit write failure rolls back the transition).
+### Testing
+Focused automated coverage includes:
+- Successful end-to-end path (`draft` → `submitted` → `under_review` → `approved`).
+- Boundary cases (empty/oversized reason, invalid attachments, mismatched loan/borrower).
+- Retry/idempotency (duplicate submit with same idempotency key).
+- Access-control (non-owner borrower, unauthorized reviewer).
+- Dependency-failure (persistence/downstream failure rolls back with no partial side effects).

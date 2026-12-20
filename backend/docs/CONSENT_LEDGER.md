@@ -168,6 +168,63 @@ Every state transition writes two records:
 
 ---
 
+## Recurring transfer instructions (Issue #670)
+
+Recurring remittance instructions are consent-based: an instruction is a stored
+*plan*, never an authorization to move funds. Every execution must be preceded by
+a fresh, user-authorized transfer intent.
+
+### States and transitions
+
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `active` | Instruction is eligible to produce a due execution | `paused`, `revoked` |
+| `paused` | Temporarily suspended; no executions due | `active`, `revoked` |
+| `revoked` | Terminal; cannot be resumed or edited | — |
+
+- `create` → `active` (requires an active `remittance_analytics`-style consent record
+  for the instruction's beneficiary/amount scope, captured with `policy_version`).
+- `edit` is only permitted in `active` or `paused`; editing a `revoked` instruction
+  returns `409` and leaves no partial state.
+- `pause` / `resume` are idempotent: pausing an already-paused instruction returns
+  the current record without side effects; resuming a `revoked` instruction returns `409`.
+- `revoke` is terminal and idempotent; revoking an already-revoked instruction
+  returns the existing record.
+
+### Input constraints
+
+- `amount` is stored and validated as an **exact integer** in the asset's smallest
+  unit (e.g. stroops for XLM). Floating-point or string decimals are rejected with `400`.
+- `schedule` must be a valid cadence (`daily` / `weekly` / `monthly`) with an explicit
+  `start_at` and optional `end_at`; `end_at` before `start_at` is rejected.
+- `beneficiary` must be a valid Stellar public key and is immutable after creation
+  (changing it requires revoke + create).
+- `consent_record_id` must reference an active consent grant owned by the same user;
+  a missing, revoked, or stale-policy consent is rejected with `403`/`409`.
+
+### Fresh-intent requirement
+
+A scheduled execution MUST NOT submit a transfer on its own. Before each due
+execution the system requires a fresh user-authorized intent (signed/confirmed by
+the user for that specific execution). If no fresh intent is present, the execution
+is skipped and recorded as `skipped_no_intent` — no funds move and no partial
+financial side effects occur.
+
+### Failure behavior
+
+- Invalid or stale actions (e.g. editing a revoked instruction, executing against a
+  revoked consent, or a stale `policy_version`) are rejected atomically: the
+  instruction state and any financial records are unchanged.
+- All write endpoints require `Authorization: Bearer <jwt>` and `Idempotency-Key`;
+  duplicate keys return the original result rather than double-executing.
+- Access control: a user may only read/modify instructions and consent records they
+  own; cross-user access returns `404`/`403` without leaking existence.
+
+### Compatibility / migration
+
+Recurring-instruction storage is additive (new table + consent linkage). No existing
+`consent_ledger` rows are modified; existing grants remain valid. The `remittance_analytics`
+purpose is reused for instruction consent, so no new purpose CHECK constraint is required.
 ## Decision replay snapshots (Issue #986)
 
 Scoring decisions pin their replay to immutable source snapshots so a replay is
