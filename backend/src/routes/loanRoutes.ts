@@ -808,3 +808,15 @@ router.post(
 );
 
 export default router;
+
+// Loan period statements (#677)
+import {
+  generateStatement,
+  listStatements,
+  getStatement,
+  downloadStatement,
+} from '../controllers/loanStatementController.js';
+router.post('/:loanId/statements', requireJwtAuth, requireScopes('read:loans'), requireLoanBorrowerAccess, generateStatement);
+router.get('/:loanId/statements', requireJwtAuth, requireScopes('read:loans'), requireLoanBorrowerAccess, listStatements);
+router.get('/:loanId/statements/:statementId', requireJwtAuth, requireScopes('read:loans'), requireLoanBorrowerAccess, getStatement);
+router.get('/:loanId/statements/:statementId/download', requireJwtAuth, requireScopes('read:loans'), requireLoanBorrowerAccess, downloadStatement);
