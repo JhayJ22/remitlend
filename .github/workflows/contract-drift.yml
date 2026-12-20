@@ -7,6 +7,7 @@ on:
       - 'backend/**'
       - 'frontend/**'
       - 'contracts/**'
+      - 'packages/openapi-client/**'
       - 'scripts/check-contract-drift.js'
       - 'scripts/check-contract-compatibility.js'
       - 'scripts/check-contract-manifest.js'
@@ -18,6 +19,7 @@ on:
     paths:
       - 'backend/**'
       - 'contracts/**'
+      - 'packages/openapi-client/**'
   workflow_dispatch:
 
 permissions:
@@ -297,6 +299,61 @@ jobs:
         with:
           name: frontend-api-types
           path: frontend/src/types/api/
+
+  openapi-client:
+    name: Generate & Verify Versioned OpenAPI Client
+    runs-on: ubuntu-latest
+    needs: contract-drift
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install backend dependencies
+        run: |
+          cd backend && npm ci
+
+      - name: Generate canonical OpenAPI spec
+        run: |
+          cd backend
+          npm run build
+          node -e "
+            const { generateOpenApiSpec } = require('./src/config/swagger.js');
+            const fs = require('fs');
+            const spec = generateOpenApiSpec();
+            fs.writeFileSync('openapi-current.json', JSON.stringify(spec, null, 2));
+          "
+
+      - name: Regenerate typed client from canonical spec
+        run: |
+          cd packages/openapi-client
+          npm ci
+          npm run generate -- --input=../../backend/openapi-current.json
+
+      - name: Fail on generated artifact drift
+        run: |
+          if ! git diff --quiet -- packages/openapi-client/src/generated; then
+            echo "::error::Generated OpenAPI client artifacts are out of date. Run 'npm run generate' in packages/openapi-client and commit the result."
+            git --no-pager diff --stat -- packages/openapi-client/src/generated
+            exit 1
+          fi
+
+      - name: Run client compatibility tests
+        run: |
+          cd packages/openapi-client
+          npm run test
+
+      - name: Upload generated client artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: openapi-client-generated
+          path: packages/openapi-client/src/generated/
 
   update-baseline:
     name: Update Baseline Spec (Manual)

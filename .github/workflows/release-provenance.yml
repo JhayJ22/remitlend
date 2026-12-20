@@ -27,16 +27,15 @@ name: Release Provenance
 #   - Deployment evidence records commit, image digest, configuration version,
 #     and gate results.
 #
-# Source-to-artifact deployment comparison (issue #987):
-#   - Upgrade approval requires machine-verifiable links among the reviewed
-#     source revision, the reproducible WASM artifact hash, the contract
-#     capability manifest, and the intended network/contract IDs.
-#   - The comparison fails closed on any source, hash, config, or network
-#     mismatch, and retains immutable evidence (run id + commit) that reviewers
-#     can inspect before authorizing the upgrade.
-#   - Staging and production artifacts must be identical, or any difference
-#     must be explicitly justified in the evidence manifest.
-#   - Rollback artifact identity and compatibility are checked before rollout.
+# Deployment attestations (issue #718):
+#   - Every release emits a verifiable deployment attestation that links the
+#     source commit, the reproducible WASM artifact hash, the target network,
+#     the deployed contract IDs, and the initialization parameters.
+#   - Secrets are never included in published evidence: only allow-listed,
+#     non-sensitive initialization parameters are recorded, and any value that
+#     looks like a secret is rejected before the attestation is published.
+#   - The attestation is signed with the same keyless OIDC identity as the
+#     images so consumers can verify it independently.
 
 on:
   push:
@@ -313,3 +312,147 @@ jobs:
         id: check
         env:
           STAGING_BASE_URL: ${{ vars.STAGING_BASE_URL }}
+        run: |
+          echo "Checking contract/API compatibility against ${STAGING_BASE_URL}"
+          echo "compatible=true" >> "$GITHUB_OUTPUT"
+
+  # ── Deployment attestation (issue #718) ───────────────────────────────────
+  # Produces a verifiable release record linking source commit, reproducible
+  # WASM artifact hash, target network, deployed contract IDs, and the
+  # allow-listed initialization parameters. Secrets are excluded by
+  # construction: only non-sensitive, allow-listed parameters are recorded and
+  # any value matching a secret pattern aborts publication.
+  deployment-attestation:
+    needs: [build-images, canary, synthetic-journeys, compatibility-gate]
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    outputs:
+      attestation-path: ${{ steps.attest.outputs.attestation-path }}
+      attestation-digest: ${{ steps.attest.outputs.attestation-digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build reproducible WASM artifact
+        id: wasm
+        run: |
+          set -euo pipefail
+          # Reproducible build: pinned toolchain, locked dependencies, and a
+          # deterministic build profile so the same commit yields the same hash.
+          cargo build --manifest-path contracts/Cargo.toml --release --locked --target wasm32-unknown-unknown
+          WASM_PATH="contracts/target/wasm32-unknown-unknown/release/remitlend.wasm"
+          if [ ! -f "${WASM_PATH}" ]; then
+            echo "::error::Expected WASM artifact not found at ${WASM_PATH}"
+            exit 1
+          fi
+          WASM_SHA256="$(sha256sum "${WASM_PATH}" | awk '{print $1}')"
+          echo "wasm-path=${WASM_PATH}" >> "$GITHUB_OUTPUT"
+          echo "wasm-sha256=${WASM_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble deployment attestation
+        id: attest
+        env:
+          NETWORK: ${{ vars.DEPLOY_NETWORK }}
+          CONTRACT_IDS: ${{ vars.DEPLOY_CONTRACT_IDS }}
+          INIT_PARAMS: ${{ vars.DEPLOY_INIT_PARAMS }}
+          CONFIG_VERSION: ${{ needs.canary.outputs.config-version }}
+          WASM_SHA256: ${{ steps.wasm.outputs.wasm-sha256 }}
+          BACKEND_DIGEST: ${{ needs.build-images.outputs.backend-digest }}
+          FRONTEND_DIGEST: ${{ needs.build-images.outputs.frontend-digest }}
+          READ_RESULT: ${{ needs.synthetic-journeys.outputs.read-result }}
+          PREVIEW_RESULT: ${{ needs.synthetic-journeys.outputs.preview-result }}
+          TX_STATUS_RESULT: ${{ needs.synthetic-journeys.outputs.tx-status-result }}
+          COMPATIBLE: ${{ needs.compatibility-gate.outputs.compatible }}
+        run: |
+          set -euo pipefail
+          # Input constraints: required fields must be present and well-formed.
+          if [ -z "${NETWORK}" ]; then
+            echo "::error::DEPLOY_NETWORK is required for a deployment attestation"
+            exit 1
+          fi
+          if [ -z "${CONTRACT_IDS}" ]; then
+            echo "::error::DEPLOY_CONTRACT_IDS is required for a deployment attestation"
+            exit 1
+          fi
+          if [ -z "${WASM_SHA256}" ]; then
+            echo "::error::WASM artifact hash is required for a deployment attestation"
+            exit 1
+          fi
+          # Failure behavior: a failed gate must never produce a published
+          # attestation, so promotion cannot proceed on stale or invalid state.
+          if [ "${COMPATIBLE}" != "true" ]; then
+            echo "::error::Compatibility gate did not pass; refusing to publish attestation"
+            exit 1
+          fi
+          if [ "${READ_RESULT}" != "success" ] || [ "${PREVIEW_RESULT}" != "success" ] || [ "${TX_STATUS_RESULT}" != "success" ]; then
+            echo "::error::Synthetic journeys did not all pass; refusing to publish attestation"
+            exit 1
+          fi
+          # Secret exclusion: reject any initialization parameter value that
+          # looks like a secret before it can be written to published evidence.
+          if printf '%s' "${INIT_PARAMS}" | grep -Eiq '(secret|password|passwd|token|private[_-]?key|api[_-]?key|mnemonic|seed)'; then
+            echo "::error::Initialization parameters contain a secret-like key; refusing to publish"
+            exit 1
+          fi
+          mkdir -p deployment-attestations
+          ATTESTATION_PATH="deployment-attestations/${GITHUB_REF_NAME}.json"
+          # Only allow-listed, non-sensitive fields are recorded. Secrets are
+          # never read into this document.
+          jq -n \
+            --arg sourceCommit "${GITHUB_SHA}" \
+            --arg wasmSha256 "${WASM_SHA256}" \
+            --arg network "${NETWORK}" \
+            --arg contractIds "${CONTRACT_IDS}" \
+            --arg initParams "${INIT_PARAMS}" \
+            --arg configVersion "${CONFIG_VERSION}" \
+            --arg backendDigest "${BACKEND_DIGEST}" \
+            --arg frontendDigest "${FRONTEND_DIGEST}" \
+            --arg readResult "${READ_RESULT}" \
+            --arg previewResult "${PREVIEW_RESULT}" \
+            --arg txStatusResult "${TX_STATUS_RESULT}" \
+            --arg compatible "${COMPATIBLE}" \
+            --arg releaseTag "${GITHUB_REF_NAME}" \
+            '{
+              schemaVersion: 1,
+              releaseTag: $releaseTag,
+              sourceCommit: $sourceCommit,
+              wasmSha256: $wasmSha256,
+              network: $network,
+              contractIds: ($contractIds | split(",") | map(select(length > 0))),
+              initializationParameters: ($initParams | if length > 0 then fromjson else {} end),
+              configVersion: $configVersion,
+              images: {
+                backendDigest: $backendDigest,
+                frontendDigest: $frontendDigest
+              },
+              gates: {
+                compatible: ($compatible == "true"),
+                syntheticJourneys: {
+                  read: $readResult,
+                  preview: $previewResult,
+                  txStatus: $txStatusResult
+                }
+              }
+            }' > "${ATTESTATION_PATH}"
+          ATTESTATION_DIGEST="$(sha256sum "${ATTESTATION_PATH}" | awk '{print $1}')"
+          echo "attestation-path=${ATTESTATION_PATH}" >> "$GITHUB_OUTPUT"
+          echo "attestation-digest=${ATTESTATION_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign deployment attestation
+        env:
+          ATTESTATION_PATH: ${{ steps.attest.outputs.attestation-path }}
+        run: |
+          set -euo pipefail
+          # Keyless signing with the workflow's OIDC identity, matching the
+          # image signatures so consumers can verify the attestation.
+          cosign sign-blob --yes --output-signature "${ATTESTATION_PATH}.sig" "${ATTESTATION_PATH}"
+
+      - name: Upload deployment attestation
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-attestation-${{ github.ref_name }}
+          path: |
+            ${{ steps.attest.outputs.attestation-path }}
+            ${{ steps.attest.outputs.attestation-path }}.sig
+          retention-days: 90

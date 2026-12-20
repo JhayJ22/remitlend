@@ -204,5 +204,24 @@ Both endpoints are gated to non-production environments (`NODE_ENV !== "producti
 
 ## Handsoff notes
 
+<!-- handsoff-issue-340 -->
+- #340: frontend: add deterministic wallet and RPC test doubles
+
+<!-- handsoff-issue-535 -->
+- #535: contracts: make pool rate changes continuous and non-retroactive
+
+<!-- handsoff-issue-532 -->
+- #532: contracts: enforce utilization and reserve limits without breaking pool solvency
+
+<!-- handsoff-issue-834 -->
+- #834: frontend: implement locale-aware date, calendar, and timezone preferences
+<!-- handsoff-issue-833 -->
+- #833: frontend: add assisted application mode with save-and-resume checkpoints
+
+<!-- handsoff-issue-716 -->
+- #716: contracts: add accounting invariants for concurrent deposit and withdrawal orderings
+
+<!-- handsoff-issue-720 -->
+- #720: contracts: implement asset-specific settlement precision metadata
 <!-- handsoff-issue-674 -->
 - #674: borrowers: compare loan offers on a normalized total-cost basis
