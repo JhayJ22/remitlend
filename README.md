@@ -199,4 +199,10 @@ Both endpoints are gated to non-production environments (`NODE_ENV !== "producti
    ```
    Update `.env` with your configuration (at 
 
-/* … truncated 2773 chars — edit only what you need near the top … */
+<!-- handsoff-issue-717 -->
+- #717: contracts: constrain configurable schedules and vector cardinality at writes
+
+## Handsoff notes
+
+<!-- handsoff-issue-674 -->
+- #674: borrowers: compare loan offers on a normalized total-cost basis

@@ -69,6 +69,8 @@ Downstream jobs query this view, never the raw table, to get the current status.
 | `remittance_analytics` | `remittance_history`, `wallet_address` | (future) |
 | `marketing_communications` | `contact_info` | notification service |
 | `third_party_sharing` | `credit_score`, `loan_history`, `remittance_history` | (future) |
+| `document_vault_sharing` | `supporting_documents` | document vault access grants |
+| `affordability_preview` | `income_estimate`, `obligations_estimate` | affordability preview (non-binding) |
 
 Adding a new purpose requires:
 1. Extending the `CHECK` constraint in a new migration.
@@ -168,6 +170,7 @@ Every state transition writes two records:
 
 ---
 
+## Borrower document vault (issue #671)
 ## Recurring transfer instructions (Issue #670)
 
 Recurring remittance instructions are consent-based: an instruction is a stored
@@ -260,43 +263,117 @@ Snapshots are subject to the same data-purpose controls as the underlying data:
 
 ## Migration
 
-File: `backend/migrations/1810000000000_consent-ledger.js`
+Borrowers own a document vault: they upload, classify, replace, and revoke access
+to supporting documents. Sharing is purpose-specific and time-boxed, and every
+grant/access event is auditable.
 
-```bash
-npm run db:migrate
-```
+### Document states
 
-The migration is fully reversible via `down` (drops table, trigger, function, view).
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `active` | Current version, visible to the borrower and to holders of a valid grant | `replaced`, `revoked` |
+| `replaced` | Superseded by a newer version; retained for audit, never served | terminal |
+| `revoked` | Borrower withdrew the document; never served | terminal |
+
+Replacement creates a new version row and marks the prior row `replaced` in the same
+transaction — no partial state is persisted if either write fails.
+
+### Input constraints
+
+- `classification` is a bounded enum (e.g. `identity`, `income`, `collateral`, `other`).
+- Uploads are validated for MIME type and size before persistence; rejected uploads
+  leave no document row and no stored blob.
+- `purpose` must be a supported consent purpose (`document_vault_sharing`).
+- Grant TTL is short-lived and bounded (e.g. ≤ 15 minutes); expired grants are never
+  honoured and are reported as `expired` in history.
+
+### Authorization & consent
+
+- Only the owning borrower may upload, classify, replace, or revoke a document.
+- Sharing a document requires an active `document_vault_sharing` consent grant
+  (see the consent ledger above) plus an explicit, purpose-specific access grant.
+- Access grants are scoped to a single document version and a single purpose; they
+  cannot be widened or reused across purposes.
+- Revoking a grant or the underlying consent takes effect immediately; in-flight
+  reads that have not yet been served are rejected.
+
+### Failure behavior
+
+- Invalid classification, unsupported MIME type, oversized upload, or stale/expired
+  grant → rejected with a 4xx and no partial writes.
+- Replacing or revoking an already-terminal document → `409`.
+- Accessing a document without a valid grant → `403`, recorded in access history.
+- All state changes are idempotent via the `Idempotency-Key` header, matching the
+  consent ledger contract.
+
+### Auditable access history
+
+Every lifecycle event is appended to an access-history table (upload, classify,
+replace, revoke, grant, access, denied) with actor, document version, purpose,
+and timestamp. History rows are append-only and never mutated.
 
 ---
 
-## Testing
+## Cash-flow affordability preview (issue #673)
 
-### Backend
+Before applying, a borrower can build a **non-binding** repayment-affordability
+preview from self-entered income and obligations. The preview is an estimate only:
+it never changes eligibility, credit scores, or any authoritative financial record,
+and it never triggers credit-score processing.
 
-```bash
-cd backend
-npm test -- --testPathPattern=consentLedgerService
-```
+### Preview states
 
-Covers: grant happy path, idempotency (dup key), all validation guards, revoke happy path,
-revoke-404, revoke-409, listConsentHistory filters, getEffectiveConsents, isConsentGranted
-version comparison, downstream-job enforcement contract.
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `draft` | Inputs being entered; nothing persisted as an estimate | `estimated`, `discarded` |
+| `estimated` | Deterministic estimate computed from user-entered inputs | `consented`, `discarded` |
+| `consented` | Borrower explicitly consented to persist/share the estimate | terminal |
+| `discarded` | Borrower abandoned the preview; no estimate retained | terminal |
 
-### Frontend
+State transitions are atomic: an invalid or stale transition is rejected with a 4xx
+and leaves no partial estimate, consent, or audit side effects.
 
-```bash
-cd frontend
-npm test -- --testPathPattern=PrivacySection
-```
+### Input constraints
 
-Covers: render four purpose rows, Consented/Not-consented badges, grant/revoke
-mutation payloads, success/error toasts, history accordion, empty history state.
+- All monetary amounts are **exact integer minor units** (e.g. cents); no floats.
+- `monthly_income` and each obligation amount must be non-negative integers within a
+  bounded maximum; negative, fractional, or out-of-range values are rejected.
+- Obligation entries are bounded in count and each carries a bounded category enum.
+- Inputs are user-entered estimates and are labelled as such; they are never treated
+  as verified facts.
 
----
+### Estimates vs. verified facts
 
-## Schema / migration compatibility
+- The preview response explicitly tags every figure as `estimated` and echoes the
+  user-entered assumptions used to derive it.
+- Verified facts (e.g. verified income or credit data) are never merged into the
+  preview without an explicit, separate consent grant.
+- The preview is non-binding: it does not create a loan application, does not alter
+  eligibility, and does not affect credit scores.
 
-No existing tables are modified. The `consent_ledger` table and `consent_effective` view
-are purely additive. No OpenAPI changes are required beyond the new routes (the Swagger
-JSDoc in `userRoutes.ts` documents them). No frontend build changes.
+### Authorization & consent
+
+- Only the authenticated borrower may create, update, or discard their own preview.
+- Persisting or sharing an estimate beyond the session requires an active
+  `affordability_preview` consent grant (see the consent ledger above).
+- Without that consent the preview remains ephemeral and is not stored as a durable
+  estimate; no eligibility or credit-score side effects occur.
+
+### Failure behavior
+
+- Invalid inputs (negative/fractional/out-of-range amounts, unknown category) → `400`
+  with no partial writes.
+- Stale or out-of-order state transition (e.g. consenting a `discarded` preview) →
+  `409` with no partial writes.
+- Missing or revoked `affordability_preview` consent when persistence is requested →
+  `403`, recorded in the audit trail.
+- All state-changing actions are idempotent via the `Idempotency-Key` header, matching
+  the consent ledger contract; retries return the original result without duplicating
+  estimates or audit rows.
+
+### Compatibility & migration
+
+- Adding the `affordability_preview` purpose extends the `consent_ledger` CHECK
+  constraint in a new migration; existing rows are unaffected.
+- The preview is additive and non-binding, so no existing eligibility, credit-score,
+  or application schema changes are required.
