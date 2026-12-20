@@ -1761,6 +1761,228 @@ Get remittance records.
 }
 ```
 
+#### GET /api/v1/remittances/corridors
+
+List active versioned cross-border remittance corridors.
+
+**Query Parameters:**
+```
+?origin=US&destination=PH&sendCurrency=USDC&payoutCurrency=PHP&includeInactive=false
+```
+
+**Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "corridors": [
+      {
+        "corridorId": "US-PH-USDC-PHP",
+        "version": 1,
+        "originCountry": "US",
+        "destinationCountry": "PH",
+        "sendCurrency": "USDC",
+        "payoutCurrency": "PHP",
+        "minAmountMinor": "10000000",
+        "maxAmountMinor": "1000000000000",
+        "kycTierRequired": "basic",
+        "settlementWindowLabel": "Instant - 5 mins",
+        "providerId": "stellar-anchor-ph",
+        "providerStatus": "available",
+        "status": "active"
+      }
+    ]
+  }
+}
+```
+
+#### GET /api/v1/remittances/corridors/{corridorId}
+
+Get a specific corridor (latest active version or `?version=<int>`).
+
+**Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "corridorId": "US-PH-USDC-PHP",
+    "version": 1,
+    "status": "active"
+  }
+}
+```
+
+#### POST /api/v1/remittances/corridors
+
+Publish a new immutable version of a corridor catalog entry (admin only).
+
+**Headers:**
+```
+Authorization: Bearer <ADMIN_JWT_TOKEN>
+```
+
+**Request Body:**
+```json
+{
+  "corridorId": "US-PH-USDC-PHP",
+  "originCountry": "US",
+  "destinationCountry": "PH",
+  "sendCurrency": "USDC",
+  "payoutCurrency": "PHP",
+  "minAmountMinor": "10000000",
+  "maxAmountMinor": "1000000000000",
+  "kycTierRequired": "standard",
+  "settlementMinSeconds": 5,
+  "settlementMaxSeconds": 300,
+  "settlementWindowLabel": "Instant - 5 mins",
+  "providerId": "stellar-anchor-ph",
+  "providerStatus": "available"
+}
+```
+
+**Response (201 Created):**
+```json
+{
+  "success": true,
+  "data": {
+    "corridorId": "US-PH-USDC-PHP",
+    "version": 2,
+    "status": "active"
+  }
+}
+```
+
+#### GET /api/v1/admin/proof-review/freshness-policies
+
+List source-type evidence freshness policies (`2026-12-01.v1`). Requires admin JWT.
+
+**Headers:**
+```
+Authorization: Bearer <ADMIN_JWT_TOKEN>
+```
+
+**Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "policies": [
+      {
+        "policyVersion": "2026-12-01.v1",
+        "sourceType": "stellar_horizon",
+        "maxAgeSeconds": 300,
+        "staleOutcome": "reject"
+      }
+    ]
+  }
+}
+```
+
+#### POST /api/v1/admin/proof-review/proofs/ingest
+
+Normalize and ingest provider evidence into a canonical proof record. Requires admin JWT.
+
+**Headers:**
+```
+Authorization: Bearer <ADMIN_JWT_TOKEN>
+```
+
+**Request Body:**
+```json
+{
+  "sourceType": "anchor_sep24",
+  "sourceIdentity": "anchor:coins-ph",
+  "remittanceId": "11111111-1111-1111-1111-111111111111",
+  "payload": {
+    "external_id": "sep24-1",
+    "amount_in": "10.00",
+    "asset_code": "USDC",
+    "status": "completed",
+    "settled_at": "2026-12-01T10:00:00Z"
+  }
+}
+```
+
+**Response (201 Created):**
+```json
+{
+  "success": true,
+  "data": {
+    "created": true,
+    "conflictCaseId": null
+  }
+}
+```
+
+#### GET /api/v1/admin/proof-review/cases
+
+List proof conflict review cases (`?status=open&conflictType=amount_mismatch&limit=50`). Requires admin JWT.
+
+**Headers:**
+```
+Authorization: Bearer <ADMIN_JWT_TOKEN>
+```
+
+**Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "cases": []
+  }
+}
+```
+
+#### GET /api/v1/admin/proof-review/cases/{caseId}
+
+Get a conflict case with all preserved source proof records and decision history. Requires admin JWT.
+
+**Headers:**
+```
+Authorization: Bearer <ADMIN_JWT_TOKEN>
+```
+
+**Response (200 OK):**
+```json
+{
+  "success": true,
+  "data": {
+    "conflictCase": { "id": "case_1", "status": "open" },
+    "sourceProofs": [],
+    "decisions": []
+  }
+}
+```
+
+#### POST /api/v1/admin/proof-review/cases/{caseId}/decisions
+
+Record an append-only operator review decision (idempotent via `Idempotency-Key` or `idempotencyKey`). Requires admin JWT.
+
+**Headers:**
+```
+Authorization: Bearer <ADMIN_JWT_TOKEN>
+```
+
+**Request Body:**
+```json
+{
+  "decision": "accept_proof",
+  "selectedProofId": "22222222-2222-2222-2222-222222222222",
+  "rationale": "Confirmed against on-chain Stellar ledger settlement"
+}
+```
+
+**Response (201 Created):**
+```json
+{
+  "success": true,
+  "data": {
+    "idempotentReplay": false,
+    "conflictCase": { "id": "case_1", "status": "resolved_accepted" }
+  }
+}
+```
+
 ---
 
 ### Notifications Endpoints

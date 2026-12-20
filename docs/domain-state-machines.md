@@ -427,3 +427,20 @@ Any change to a state above requires updating this document **and** the owning
 code in the same pull request; the documentation test enforces it.
 
 delivery never mutates `status`.
+
+---
+
+## Remittance Corridor, Canonical Proof, Freshness & Conflict Review States (#660, #661, #662, #664)
+
+- **Corridor catalog (`corridor_catalog_entries.status`)**: `active` | `deprecated` | `retired`
+  - **Provider availability (`provider_status`)**: `available` | `degraded` | `unavailable`
+- **Canonical proof verification (`canonical_proof_records.verification_status`)**: `verified` | `provisional` | `unverified` | `rejected` | `conflicted`
+- **Evidence freshness (`freshness_status` / `freshness_outcome`)**:
+  - `fresh` -> `accept`
+  - `stale` -> `reject` | `downgrade_to_provisional` | `require_review` (per `source_type` policy)
+  - `invalid_future_timestamp` -> `reject`
+- **Proof conflict review queue (`proof_conflict_cases.status`)**:
+  - `open` -> `in_review` | `escalated` | `resolved_accepted` | `resolved_rejected`
+  - `in_review` -> `escalated` | `resolved_accepted` | `resolved_rejected`
+  - `escalated` -> `in_review` | `resolved_accepted` | `resolved_rejected`
+  - `resolved_accepted`, `resolved_rejected` are terminal (no further transitions permitted).

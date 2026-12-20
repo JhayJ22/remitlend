@@ -3,9 +3,13 @@
 import * as React from "react";
 import { Modal } from "../ui/Modal";
 import { Button } from "../ui/Button";
-import { AlertTriangle, ArrowRight, Info, Fuel } from "lucide-react";
+import { AlertTriangle, ArrowRight, Info, Fuel, ShieldAlert } from "lucide-react";
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import {
+  reconcilePreviewWithDecodedXdr,
+  type PreviewVerificationResult,
+} from "../../utils/transactionPreviewVerifier";
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -33,8 +37,16 @@ export interface TransactionPreviewData {
   operations: TransactionOperation[];
   balanceChanges: BalanceChange[];
   estimatedGasFee?: string;
+  feeStroops?: string;
   network: string;
+  networkPassphrase?: string;
   contractAddress?: string;
+  action?: string;
+  amountStroops?: string;
+  recipient?: string;
+  expiresAt?: string;
+  expiresAtUnix?: number;
+  unsignedXdr?: string;
 }
 
 interface TransactionPreviewModalProps {
@@ -63,9 +75,125 @@ export function TransactionPreviewModal({
     }
   }, [isOpen]);
 
+  const primaryOp = data.operations[0];
+  const displayAction = data.action ?? primaryOp?.type ?? "Contract Interaction";
+  const displayAmount = primaryOp?.amount
+    ? `${primaryOp.amount}${primaryOp.token ? ` ${primaryOp.token}` : ""}`
+    : "See operations";
+  const displayFee = data.estimatedGasFee
+    ? `${data.estimatedGasFee} XLM`
+    : data.feeStroops
+      ? `${data.feeStroops} stroops`
+      : "Not specified";
+  const displayRecipient = data.recipient ?? primaryOp?.to ?? "Contract / Self";
+  const displayExpiry =
+    data.expiresAt ??
+    (data.expiresAtUnix ? new Date(data.expiresAtUnix * 1000).toISOString() : "No expiry set");
+
+  const verification: PreviewVerificationResult | null = React.useMemo(() => {
+    if (!data.unsignedXdr) return null;
+    return reconcilePreviewWithDecodedXdr(
+      {
+        network: data.network,
+        contractAddress: data.contractAddress,
+        action: data.action ?? primaryOp?.type,
+        amount: primaryOp?.amount,
+        amountStroops: data.amountStroops,
+        estimatedGasFee: data.estimatedGasFee,
+        feeStroops: data.feeStroops,
+        recipient: data.recipient ?? primaryOp?.to,
+        expiresAt: data.expiresAt,
+        expiresAtUnix: data.expiresAtUnix,
+      },
+      data.unsignedXdr,
+      data.networkPassphrase,
+    );
+  }, [data, primaryOp]);
+
+  const isVerificationBlocked = verification !== null && !verification.ok;
+
+  const handleConfirmClick = () => {
+    if (isVerificationBlocked) return;
+    onConfirm();
+  };
+
   return (
     <Modal isOpen={isOpen} onClose={onClose} title="Review Transaction" className="max-w-2xl">
       <div className="space-y-6">
+        {/* Plain-Language Signature Summary */}
+        <div
+          className="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-zinc-800 dark:bg-zinc-900/50"
+          aria-label="Signature Request Summary"
+        >
+          <h4 className="text-sm font-semibold text-gray-900 dark:text-zinc-100 mb-3">
+            Plain-Language Signature Summary
+          </h4>
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-xs">
+            <div>
+              <dt className="text-gray-500 dark:text-zinc-400">Network</dt>
+              <dd className="font-medium text-gray-900 dark:text-zinc-100">{data.network}</dd>
+            </div>
+            <div>
+              <dt className="text-gray-500 dark:text-zinc-400">Contract</dt>
+              <dd className="font-mono font-medium text-gray-900 dark:text-zinc-100 break-all">
+                {data.contractAddress ?? "Not specified"}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-gray-500 dark:text-zinc-400">Action</dt>
+              <dd className="font-medium text-gray-900 dark:text-zinc-100">{displayAction}</dd>
+            </div>
+            <div>
+              <dt className="text-gray-500 dark:text-zinc-400">Amount</dt>
+              <dd className="font-medium text-gray-900 dark:text-zinc-100">{displayAmount}</dd>
+            </div>
+            <div>
+              <dt className="text-gray-500 dark:text-zinc-400">Fee</dt>
+              <dd className="font-medium text-gray-900 dark:text-zinc-100">{displayFee}</dd>
+            </div>
+            <div>
+              <dt className="text-gray-500 dark:text-zinc-400">Recipient</dt>
+              <dd className="font-mono font-medium text-gray-900 dark:text-zinc-100 break-all">
+                {displayRecipient}
+              </dd>
+            </div>
+            <div className="sm:col-span-2">
+              <dt className="text-gray-500 dark:text-zinc-400">Expiry</dt>
+              <dd className="font-medium text-gray-900 dark:text-zinc-100">{displayExpiry}</dd>
+            </div>
+          </dl>
+        </div>
+
+        {/* Decoded XDR Mismatch Blocker */}
+        {isVerificationBlocked && verification && (
+          <div
+            role="alert"
+            className="rounded-lg border border-red-300 bg-red-50 p-4 dark:border-red-800 dark:bg-red-950/30"
+          >
+            <div className="flex gap-3">
+              <ShieldAlert className="h-5 w-5 text-red-600 dark:text-red-400 flex-shrink-0 mt-0.5" />
+              <div className="space-y-2">
+                <h4 className="text-sm font-semibold text-red-900 dark:text-red-300">
+                  Signature Blocked: {verification.reason}
+                </h4>
+                <p className="text-xs text-red-800 dark:text-red-400">
+                  The decoded transaction payload does not match this preview. Confirmation is
+                  blocked for your safety.
+                </p>
+                {verification.mismatches.length > 0 && (
+                  <ul className="space-y-1 text-xs text-red-800 dark:text-red-300">
+                    {verification.mismatches.map((m) => (
+                      <li key={m.field}>
+                        <strong>{m.label}:</strong> preview &ldquo;{m.previewValue}&rdquo; vs
+                        decoded &ldquo;{m.decodedValue}&rdquo;
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
         {/* Network Badge */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -222,13 +350,17 @@ export function TransactionPreviewModal({
           </Button>
           <Button
             variant="primary"
-            onClick={onConfirm}
-            disabled={!hasAcknowledged || isLoading}
+            onClick={handleConfirmClick}
+            disabled={!hasAcknowledged || isLoading || isVerificationBlocked}
             isLoading={isLoading}
             rightIcon={!isLoading ? <ArrowRight className="h-4 w-4" /> : undefined}
             className="flex-1"
           >
-            {isLoading ? "Processing..." : "Sign Transaction"}
+            {isLoading
+              ? "Processing..."
+              : isVerificationBlocked
+                ? "Confirmation Blocked"
+                : "Sign Transaction"}
           </Button>
         </div>
       </div>

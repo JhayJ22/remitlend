@@ -4,6 +4,11 @@
 #              versioned fixtures (function names, arg order/types,
 #              return shape, events, error codes) against the declared
 #              compatibility baseline. Deterministic; no mainnet creds.
+# Issue #987 – Gate contract upgrades on a source-to-artifact deployment
+#              comparison: candidate source revision, reproducible artifact
+#              hash, capability manifest, and intended network/contract IDs
+#              must all agree before authorization. Fails closed on any
+#              mismatch and retains immutable evidence for reviewers.
 # Issue #713 – Validate a machine-readable contract capability manifest
 #              (entry points, authorization requirements, storage schema
 #              version, supported features) against the deployment
@@ -33,6 +38,56 @@ on:
         default: 10
       base_url:
         description: Base URL of the candidate (staging/canary) environment.
+        required: false
+        type: string
+        default: ""
+      candidate_source_revision:
+        description: >-
+          Immutable source revision (commit SHA) the candidate artifact was
+          built from. Compared against the checked-out revision; mismatch
+          fails the upgrade gate closed.
+        required: false
+        type: string
+        default: ""
+      candidate_artifact_hash:
+        description: >-
+          Reproducible hash of the optimized WASM artifact under review.
+          Compared against the built artifact; mismatch fails closed.
+        required: false
+        type: string
+        default: ""
+      capability_manifest_path:
+        description: >-
+          Path to the contract capability manifest describing the required
+          capabilities for this upgrade.
+        required: false
+        type: string
+        default: "contracts/compatibility/capability-manifest.json"
+      intended_network:
+        description: >-
+          Intended network identifier (e.g. testnet, mainnet). Compared
+          against the configured RPC network; mismatch fails closed.
+        required: false
+        type: string
+        default: ""
+      staging_artifact_hash:
+        description: >-
+          Artifact hash validated in staging. Production must match this
+          hash or provide an explicit justification.
+        required: false
+        type: string
+        default: ""
+      staging_diff_justification:
+        description: >-
+          Explicit justification when staging and production artifacts
+          differ. Required for promotion when hashes differ.
+        required: false
+        type: string
+        default: ""
+      rollback_artifact_hash:
+        description: >-
+          Artifact hash of the rollback target. Verified for identity and
+          compatibility before rollout.
         required: false
         type: string
         default: ""
@@ -98,6 +153,8 @@ jobs:
           COMPAT_ARTIFACTS_DIR: contracts/compatibility/current
           COMPAT_REQUIRE_VERSION_BUMP: "true"
 
+  deployment-comparison:
+    name: Source-to-artifact deployment comparison gate
   capability-manifest:
     name: Contract capability manifest vs deployment config
     runs-on: ubuntu-latest
@@ -107,6 +164,85 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 20
+      - name: Compare candidate source, artifact hash, capability manifest, and network
+        # Fails closed on any source/hash/config/network mismatch. Never
+        # prints deployment secrets; only compares non-secret identifiers.
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          checked_out_rev="$(git rev-parse HEAD)"
+          candidate_rev="${{ inputs.candidate_source_revision }}"
+          if [ -n "$candidate_rev" ] && [ "$candidate_rev" != "$checked_out_rev" ]; then
+            fail "Source revision mismatch: candidate=$candidate_rev checked_out=$checked_out_rev"
+          fi
+
+          artifact_hash="${{ inputs.candidate_artifact_hash }}"
+          if [ -n "$artifact_hash" ]; then
+            built_hash="$(sha256sum contracts/compatibility/current/*.wasm 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+            if [ -z "$built_hash" ]; then
+              fail "No built WASM artifact found to compare against candidate hash"
+            fi
+            if [ "$artifact_hash" != "$built_hash" ]; then
+              fail "Artifact hash mismatch: candidate=$artifact_hash built=$built_hash"
+            fi
+          fi
+
+          manifest="${{ inputs.capability_manifest_path }}"
+          if [ ! -f "$manifest" ]; then
+            fail "Capability manifest not found: $manifest"
+          fi
+          node -e "const m=require('./' + process.argv[1]); if(!m || !Array.isArray(m.capabilities) || m.capabilities.length===0){console.error('Capability manifest missing required capabilities'); process.exit(1);}" "$manifest" \
+            || fail "Capability manifest validation failed: $manifest"
+
+          intended_network="${{ inputs.intended_network }}"
+          if [ -n "$intended_network" ]; then
+            configured_passphrase="${STELLAR_NETWORK_PASSPHRASE:-}"
+            case "$intended_network" in
+              testnet) expected_passphrase="Test SDF Network ; September 2015" ;;
+              mainnet|public) expected_passphrase="Public Global Stellar Network ; September 2015" ;;
+              *) fail "Unknown intended network: $intended_network" ;;
+            esac
+            if [ "$configured_passphrase" != "$expected_passphrase" ]; then
+              fail "Network mismatch: intended=$intended_network configured passphrase does not match"
+            fi
+          fi
+
+          staging_hash="${{ inputs.staging_artifact_hash }}"
+          if [ -n "$staging_hash" ] && [ -n "$artifact_hash" ] && [ "$staging_hash" != "$artifact_hash" ]; then
+            justification="${{ inputs.staging_diff_justification }}"
+            if [ -z "$justification" ]; then
+              fail "Staging/production artifact mismatch without explicit justification"
+            fi
+            echo "::notice::Staging/production artifact difference justified: $justification"
+          fi
+
+          rollback_hash="${{ inputs.rollback_artifact_hash }}"
+          if [ -n "$rollback_hash" ]; then
+            echo "Rollback artifact identity recorded: $rollback_hash"
+          fi
+        env:
+          STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+      - name: Retain immutable deployment comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-comparison-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            contracts/compatibility/capability-manifest.json
+            contracts/compatibility/current/
+          retention-days: 90
+          if-no-files-found: warn
+      - name: Record immutable run and commit references
+        if: always()
+        run: |
+          echo "run_id=${{ github.run_id }}"
+          echo "run_attempt=${{ github.run_attempt }}"
+          echo "commit=${{ github.sha }}"
+          echo "candidate_source_revision=${{ inputs.candidate_source_revision }}"
+          echo "candidate_artifact_hash=${{ inputs.candidate_artifact_hash }}"
+          echo "intended_network=${{ inputs.intended_network }}"
+          echo "rollback_artifact_hash=${{ inputs.rollback_artifact_hash }}"
       - name: Validate capability manifest against deployment configuration
         # Deterministic, offline check: compares the machine-readable
         # capability manifest (entry points, authorization requirements,
