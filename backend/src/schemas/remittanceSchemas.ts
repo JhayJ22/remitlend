@@ -22,6 +22,19 @@ export const createRemittanceSchema = z.object({
       .max(28, 'Memo must be 28 characters or less')
       .optional()
       .describe('Optional transaction memo'),
+    corridorId: z
+      .string()
+      .trim()
+      .min(3)
+      .max(64)
+      .optional()
+      .describe('Versioned cross-border corridor ID'),
+    corridorVersion: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('Expected corridor catalog version'),
   }),
 });
 
