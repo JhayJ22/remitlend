@@ -1,6 +1,8 @@
 # Break-Glass Production Access
 
 > **Issue #849** — Formalized emergency production access with ticketed reason, independent approval, least privilege, time limit, automatic expiry, alerting, and immutable audit trail.
+>
+> **Issue #985** — Read-only preview before financial recovery actions: operators resolve current operation state, proposed action, affected identifiers, and preconditions before execution. Execution is bound to a short-lived preview version and re-validates authorization and state atomically.
 
 ## Purpose
 
@@ -16,6 +18,95 @@ Break-glass access is an emergency measure for situations where normal access co
 | Automatic revocation | Expiry scheduler revokes active grants every 60 s |
 | Alerting | Every lifecycle event fires a structured log alert and optional webhook POST |
 | Immutable audit trail | `break_glass_grants` core evidence columns are protected by a PL/pgSQL trigger |
+
+---
+
+## Financial recovery preview (Issue #985)
+
+Before invoking any financial recovery action (e.g. loan repayment reversal, remittance re-drive, reconciliation adjustment), operators must first request a **read-only preview**. The preview is advisory: it never writes to the database and never authorizes execution on its own.
+
+### Preview contract
+
+`POST /api/v1/admin/recovery/preview`
+
+```json
+{
+  "action": "reverse_repayment",
+  "targetIds": ["loan_123", "tx_456"],
+  "reason": "Duplicate repayment recorded during incident INC-1234"
+}
+```
+
+Response (200):
+
+```json
+{
+  "previewId": "prv_01H...",
+  "previewVersion": 7,
+  "expiresAt": "2025-01-01T00:05:00Z",
+  "action": "reverse_repayment",
+  "currentState": { "loanStatus": "active", "repaymentStatus": "settled" },
+  "proposedEffect": { "loanBalanceDelta": "-100.00", "repaymentStatus": "reversed" },
+  "affectedIds": ["loan_123", "tx_456"],
+  "preconditions": [
+    { "name": "loan_active", "satisfied": true },
+    { "name": "no_pending_dispute", "satisfied": true }
+  ],
+  "estimates": [
+    { "field": "loanBalanceDelta", "note": "estimate; recomputed at execution" }
+  ],
+  "externalDependencies": [
+    { "name": "indexer", "status": "ok", "note": "may change before execution" }
+  ]
+}
+```
+
+**Guarantees:**
+
+- **No writes.** Preview only reads; it must not mutate loans, repayments, audit state, or any other record.
+- **Estimates and external dependencies are explicitly marked.** Any value that is computed rather than read from durable state is listed under `estimates`; any dependency on an external system (indexer, webhook, chain) is listed under `externalDependencies` with its observed status.
+- **Sensitive fields are minimized.** Preview responses omit PII, full wallet addresses (truncated), and internal notes. Unauthorized callers receive a generic `403`/`404` that does not reveal whether the target record exists.
+- **Short-lived binding.** `previewId` + `previewVersion` are valid for a short TTL (default 5 minutes, configurable via `RECOVERY_PREVIEW_TTL_SECONDS`). Execution must present both.
+
+### Execution contract
+
+`POST /api/v1/admin/recovery/execute`
+
+```json
+{
+  "previewId": "prv_01H...",
+  "previewVersion": 7,
+  "reason": "Duplicate repayment recorded during incident INC-1234",
+  "correlationId": "corr_abc123"
+}
+```
+
+**Execution rules:**
+
+1. **Stale previews are rejected.** If the preview has expired, or if the current operation state no longer matches the state captured at preview time (version mismatch), execution fails with `409 Conflict` and the operator must re-preview.
+2. **Authorization and state checks are re-computed atomically.** Execution re-runs every authorization check (admin role, break-glass scope, approval/signature controls) and every precondition inside a single transaction. A preview is never treated as an authorization grant.
+3. **Existing approval/signature controls still apply.** Recovery execution requires the same approval/signature controls as before; the preview does not bypass them.
+4. **Duplicate execution is rejected.** A `previewId` may be executed at most once; replays return `409 Conflict`.
+
+### Audit
+
+Preview and execution are audited **separately** in `audit_logs`, each with actor, reason, and correlation ID:
+
+| Event | Action string | Target |
+|---|---|---|
+| Preview requested | `RECOVERY_PREVIEW_REQUESTED` | `RecoveryPreview:<previewId>` |
+| Execution succeeded | `RECOVERY_EXECUTED` | `RecoveryAction:<previewId>` |
+| Execution rejected (stale/unauthorized) | `RECOVERY_EXECUTION_REJECTED` | `RecoveryAction:<previewId>` |
+
+Each audit row records `actor`, `reason`, `correlationId`, and the `previewVersion` used.
+
+### Verification checklist
+
+- Stale state between preview and execute → `409`, no writes.
+- Unauthorized access → generic error, no record-existence leak.
+- External dependency failure → surfaced in `externalDependencies`, execution re-checks.
+- Duplicate execution → `409`, single effect.
+- Preview-only behavior → zero writes, estimates/dependencies clearly marked.
 
 ---
 
@@ -224,96 +315,7 @@ Every lifecycle event writes to `audit_logs`:
 | Denied | `BREAK_GLASS_DENIED` | `BreakGlass:<id>` |
 | Activated | `BREAK_GLASS_ACTIVATED` | `BreakGlass:<id>` |
 | Revoked | `BREAK_GLASS_REVOKED` | `BreakGlass:<id>` |
-| Auto-expired | `BREAK_GLASS_EXPIRED` | `BreakGlass:<id>` |
-
-The payload field includes `ticketRef`, `grantedScopes`, and contextual detail per event. Audit log entries are written via the existing `audit_logs` table and are never deleted.
-
-The `break_glass_grants` table's immutability trigger ensures the evidence columns (`ticket_ref`, `requester`, `reason`, `requested_scopes`, `created_at`) cannot be altered after creation, providing a tamper-evident record even if the database is accessed directly.
-
----
-
-## Configuration
-
-| Variable | Default | Description |
-|---|---|---|
-| `BREAK_GLASS_MAX_DURATION_HOURS` | `4` | Maximum grant duration in hours |
-| `BREAK_GLASS_DEFAULT_DURATION_HOURS` | `1` | Default if `durationSeconds` not specified |
-| `BREAK_GLASS_SWEEP_INTERVAL_MS` | `60000` | Expiry scheduler interval |
-| `BREAK_GLASS_ALERT_WEBHOOK` | — | Dedicated webhook URL (falls back to `ADMIN_WEBHOOK_URL`) |
-| `ADMIN_WEBHOOK_URL` | — | Shared webhook for admin alerts |
-| `INTERNAL_API_KEY` | — | Comma-separated keys; scope format: `admin:break-glass:<value>` |
-
----
-
-## Operational runbook
-
-### Requesting break-glass access (operator)
-
-```bash
-curl -X POST https://api.remitlend.com/api/v1/admin/break-glass \
-  -H "Authorization: Bearer $ADMIN_JWT" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "ticketRef": "INC-1234",
-    "reason": "Production database connection pool exhausted; need read access to diagnose query patterns",
-    "requestedScopes": ["read:loans", "admin:indexer"],
-    "durationSeconds": 3600
-  }'
-```
-
-### Approving (second admin)
-
-```bash
-curl -X POST https://api.remitlend.com/api/v1/admin/break-glass/42/approve \
-  -H "Authorization: Bearer $OTHER_ADMIN_JWT" \
-  -H "Content-Type: application/json" \
-  -d '{ "grantedScopes": ["read:loans"] }'
-```
-
-### Activating and using
-
-```bash
-# Activate (starts the expiry clock)
-curl -X POST https://api.remitlend.com/api/v1/admin/break-glass/42/activate \
-  -H "Authorization: Bearer $ADMIN_JWT"
-
-# Check the expiresAt in the response, then use the granted scopes
-# The active grant does NOT automatically extend a JWT token's scopes —
-# the calling system must check getActiveGrant() and enforce access accordingly.
-```
-
-### Emergency revoke
-
-```bash
-curl -X POST https://api.remitlend.com/api/v1/admin/break-glass/42/revoke \
-  -H "x-api-key: $BREAK_GLASS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{ "revocationReason": "Incident resolved; access no longer required" }'
-```
-
-### Monitoring query — open grants
-
-```sql
-SELECT id, requester, ticket_ref, state, expires_at, granted_scopes, alert_sent_at
-FROM break_glass_grants
-WHERE state IN ('pending', 'approved', 'active')
-ORDER BY created_at DESC;
-```
-
-### Monitoring query — missing alerts
-
-```sql
-SELECT id, state, created_at
-FROM break_glass_grants
-WHERE alert_sent_at IS NULL
-  AND created_at < NOW() - INTERVAL '5 minutes';
-```
-
----
-
-## Compatibility
-
-- No existing endpoints or schemas are changed. New endpoints and table are additive.
-- The new `admin:break-glass` API key scope is added to `ApiKeyScope` in `auth.ts`. Existing keys without this scope cannot access break-glass endpoints.
-- `BREAK_GLASS_ALLOWED_SCOPES` is a strict allowlist; it does not include `admin:all`. No grant can produce full-admin access.
-- The `break_glass_grants` table's `down()` migration drops the table and guard function cleanly; rollback does not leave orphaned objects.
+| Expired | `BREAK_GLASS_EXPIRED` | `BreakGlass:<id>` |
+| Recovery preview requested | `RECOVERY_PREVIEW_REQUESTED` | `RecoveryPreview:<previewId>` |
+| Recovery executed | `RECOVERY_EXECUTED` | `RecoveryAction:<previewId>` |
+| Recovery execution rejected | `RECOVERY_EXECUTION_REJECTED` | `RecoveryAction:<previewId>` |

@@ -209,4 +209,75 @@ describe("RemittanceForm", () => {
     expect(amountInput.disabled).toBe(true);
     expect(submitButton.disabled).toBe(true);
   });
+
+  it("should display corridor metadata and reject token mismatch on selected corridor", async () => {
+    const user = userEvent.setup();
+    const { useCreateRemittance } = require("../../hooks/useApi");
+    useCreateRemittance.mockReturnValue({
+      mutateAsync: jest.fn(),
+      isPending: false,
+    });
+
+    render(<RemittanceForm onSuccess={mockOnSuccess} />);
+
+    const corridorSelect = screen.getByLabelText(/^Corridor/);
+    await user.selectOptions(corridorSelect, "EU-PH-EURC-PHP");
+    expect(screen.getByText(/Provider: stellar-anchor-eu-ph/)).toBeInTheDocument();
+
+    // Token defaults to USDC, which mismatches EU-PH-EURC-PHP (requires EURC)
+    await user.type(screen.getByPlaceholderText("G... (Stellar public key)"), VALID_ADDRESS);
+    await user.type(screen.getByPlaceholderText("0.00"), "10");
+    await user.click(screen.getByRole("button", { name: /review/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Token USDC is not supported for corridor EU-PH-EURC-PHP/),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("should reject unavailable corridor provider before previewing transaction", async () => {
+    const user = userEvent.setup();
+    const { useCreateRemittance } = require("../../hooks/useApi");
+    useCreateRemittance.mockReturnValue({
+      mutateAsync: jest.fn(),
+      isPending: false,
+    });
+
+    render(
+      <RemittanceForm
+        onSuccess={mockOnSuccess}
+        corridors={[
+          {
+            corridorId: "US-PH-USDC-PHP",
+            version: 2,
+            originCountry: "US",
+            destinationCountry: "PH",
+            sendCurrency: "USDC",
+            payoutCurrency: "PHP",
+            minAmountMinor: "10000000",
+            maxAmountMinor: "1000000000000",
+            kycTierRequired: "basic",
+            settlementMinSeconds: 5,
+            settlementMaxSeconds: 300,
+            settlementWindowLabel: "Instant - 5 mins",
+            providerId: "stellar-anchor-ph",
+            providerStatus: "unavailable",
+            status: "active",
+          },
+        ]}
+      />,
+    );
+
+    await user.selectOptions(screen.getByLabelText(/^Corridor/), "US-PH-USDC-PHP");
+    await user.type(screen.getByPlaceholderText("G... (Stellar public key)"), VALID_ADDRESS);
+    await user.type(screen.getByPlaceholderText("0.00"), "10");
+    await user.click(screen.getByRole("button", { name: /review/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Provider stellar-anchor-ph is currently unavailable/),
+      ).toBeInTheDocument();
+    });
+  });
 });

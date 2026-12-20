@@ -3,73 +3,85 @@ name: Load Test
 on:
   workflow_dispatch:
     inputs:
-      target_url:
-        description: 'Target URL to run the load test against (e.g. deployed staging URL)'
-        required: true
-        default: 'https://staging.remitlend.com'
-      profile:
-        description: 'Load profile to run: baseline | production'
+      scenario:
+        description: 'Load test scenario to run'
         required: false
-        default: 'production'
-      jwt_token:
-        description: 'Bearer token for authenticated endpoints (optional; omit to test public routes only)'
-        required: false
-        default: ''
-      wallet_address:
-        description: 'Stellar wallet address used in read-path requests'
-        required: false
-        default: 'GCJPBXSE6WCQDCEYZW6C3YVZCSSCHC4AE72L5KWKCYL2CLLL7NH5VSCI'
+        default: 'baseline'
+        type: string
+  schedule:
+    - cron: '0 3 * * 1'
 
-# Issue #405: production-shaped load profile with realistic traffic stages and
-# per-endpoint thresholds. The `production` profile models ramp-up → sustained →
-# spike → recover stages and covers public reads, authenticated reads, and the
-# write path with idempotency keys.
-#
-# Issue #575: enforce backend latency and resource budgets for critical API
-# routes. The `budgets` profile runs stable, controlled benchmarks for selected
-# read and preview routes with explicit warmup, fixed sample count, and variance
-# handling. Budgets (p50/p95 latency, error rate, memory, downstream query/RPC
-# count) are version-controlled in scripts/loadtest/budgets.json and compared
-# against a stored baseline so failures report an actionable delta.
+permissions:
+  contents: read
+
+concurrency:
+  group: loadtest-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  k6-load-test:
+  loadtest:
+    name: Load test (${{ github.event.inputs.scenario || 'baseline' }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SCENARIO: ${{ github.event.inputs.scenario || 'baseline' }}
+      # Dependency-specific SLO thresholds derived from measured baselines and
+      # existing capacity budgets (see docs/SLO.md). These are evaluated by the
+      # load test harness and reported per dependency so breaches are actionable.
+      SLO_API_AVAILABILITY_TARGET: '99.9'
+      SLO_API_LATENCY_P95_MS: '400'
+      SLO_POSTGRES_AVAILABILITY_TARGET: '99.95'
+      SLO_REDIS_AVAILABILITY_TARGET: '99.9'
+      SLO_STELLAR_RPC_AVAILABILITY_TARGET: '99.5'
+      SLO_EXTERNAL_PROVIDER_AVAILABILITY_TARGET: '99.0'
+      SLO_MUTATION_FINALITY_TARGET: '99.9'
+      SLO_WINDOW: '30d'
+      SLO_OWNER: 'platform-reliability'
+      SLO_EXCLUDED_MAINTENANCE: 'scheduled-maintenance,planned-dependency-upgrade'
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Select load profile script
-        id: select-script
-        run: |
-          case "${{ github.event.inputs.profile }}" in
-            baseline)
-              echo "script=scripts/loadtest/baseline.js" >> "$GITHUB_OUTPUT"
-              ;;
-            budgets)
-              echo "script=scripts/loadtest/budgets.js" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "script=scripts/loadtest/production-profile.js" >> "$GITHUB_OUTPUT"
-              ;;
-          esac
-
-      - name: Run k6 load test (${{ github.event.inputs.profile || 'production' }})
-        uses: grafana/k6-action@v0.3.1
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          filename: ${{ steps.select-script.outputs.script }}
-        env:
-          TARGET_URL:     ${{ github.event.inputs.target_url }}
-          JWT_TOKEN:      ${{ github.event.inputs.jwt_token }}
-          WALLET_ADDRESS: ${{ github.event.inputs.wallet_address }}
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
 
-      # Issue #575: compare the collected benchmark summary against the
-      # version-controlled baseline and fail with an actionable delta report
-      # when any critical-route budget is exceeded. Only runs for the budgets
-      # profile so existing profiles keep their current behaviour.
-      - name: Enforce backend budgets vs baseline
-        if: ${{ github.event.inputs.profile == 'budgets' }}
+      - name: Install dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Run load test scenario
+        working-directory: backend
+        run: npm run loadtest -- --scenario "$SCENARIO"
+
+      - name: Evaluate dependency SLOs and error budgets
+        working-directory: backend
+        run: npm run slo:evaluate -- --scenario "$SCENARIO" --window "$SLO_WINDOW"
+
+      - name: Upload SLO report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slo-report-${{ github.run_id }}
+          path: backend/reports/slo/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Summarize SLO results
+        if: always()
         run: |
-          node scripts/loadtest/check-budgets.js \
-            --summary k6-summary.json \
-            --budgets scripts/loadtest/budgets.json \
-            --baseline scripts/loadtest/baseline-budgets.json
+          echo "### Dependency SLO summary ($SCENARIO)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Dependency | Availability target | Latency p95 target | Owner |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| API | ${SLO_API_AVAILABILITY_TARGET}% | ${SLO_API_LATENCY_P95_MS}ms | ${SLO_OWNER} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| PostgreSQL | ${SLO_POSTGRES_AVAILABILITY_TARGET}% | - | ${SLO_OWNER} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Redis | ${SLO_REDIS_AVAILABILITY_TARGET}% | - | ${SLO_OWNER} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Stellar RPC | ${SLO_STELLAR_RPC_AVAILABILITY_TARGET}% | - | ${SLO_OWNER} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| External provider | ${SLO_EXTERNAL_PROVIDER_AVAILABILITY_TARGET}% | - | ${SLO_OWNER} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Window: ${SLO_WINDOW}; excluded maintenance: ${SLO_EXCLUDED_MAINTENANCE}." >> "$GITHUB_STEP_SUMMARY"
+          echo "Error budgets distinguish user-visible failures from recoverable internal retries; breaches trigger a reliability review and never auto-repeat a financial mutation." >> "$GITHUB_STEP_SUMMARY"

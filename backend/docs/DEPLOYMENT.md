@@ -34,6 +34,70 @@ line as well, allowing correlation across services.
 Logs can be correlated in production by filtering on `requestId` (single request) or
 `traceId` (cross-service trace).
 
+## Dependency-Specific SLOs and Error Budgets
+
+An overall API availability target hides whether failures originate in PostgreSQL, Redis,
+Stellar RPC, or an external provider. The objectives below are defined per dependency and
+per user-visible financial journey so that teams can attribute failures and bound retry
+behavior. Thresholds are derived from measured production baselines and the existing
+capacity budgets (see the capacity planning notes); they are not arbitrary targets and
+must be re-baselined whenever the measured baseline shifts materially.
+
+### SLI / SLO definitions
+
+Each SLO names its event source, denominator, window, owner, and excluded maintenance
+conditions. Latency is measured at the backend boundary; correctness/finality is measured
+against the authoritative ledger or chain state.
+
+| SLO | Journey | SLI (event source) | Denominator | Window | Target | Owner | Excluded maintenance |
+|-----|---------|--------------------|-------------|--------|--------|-------|----------------------|
+| Read availability | Critical read journeys (balance, transaction history, account state) | Successful reads / total read requests (`http_request_duration_seconds` + `http_requests_total` at the API boundary) | All read requests excluding client 4xx | 30d rolling | 99.9% | Backend on-call | Planned deploys, dependency maintenance windows |
+| Read latency | Critical read journeys | Reads completing under the measured p95 baseline (`http_request_duration_seconds_bucket`) | All successful reads | 30d rolling | p95 within baseline | Backend on-call | Planned deploys, dependency maintenance windows |
+| Mutation correctness/finality | Financial mutations (transfers, approvals, contract calls) | Mutations reaching confirmed finality / total accepted mutations (`mutation_finality_total` reconciled against ledger/chain state) | All accepted mutations | 30d rolling | 99.95% | Backend on-call + Ledger owner | Planned deploys, chain maintenance windows |
+| Mutation latency | Financial mutations | Mutations confirmed under the measured p95 baseline (`mutation_duration_seconds_bucket`) | All accepted mutations | 30d rolling | p95 within baseline | Backend on-call | Planned deploys, chain maintenance windows |
+| PostgreSQL availability | All journeys | Successful DB operations / total DB operations (`pg_query_duration_seconds` + `pg_query_errors_total`) | All DB operations | 30d rolling | 99.95% | Data platform on-call | Planned DB maintenance, failover drills |
+| Redis availability | Caching, rate limiting, idempotency | Successful Redis operations / total Redis operations (`redis_command_duration_seconds` + `redis_command_errors_total`) | All Redis operations | 30d rolling | 99.9% | Data platform on-call | Planned Redis maintenance |
+| Stellar RPC availability | Chain reads and submissions | Successful RPC calls / total RPC calls (`stellar_rpc_duration_seconds` + `stellar_rpc_errors_total`) | All RPC calls | 30d rolling | 99.9% | Integrations on-call | Stellar network maintenance, RPC provider maintenance |
+| External provider availability | Provider-backed journeys (webhooks, notifications, KYC) | Successful provider calls / total provider calls (`provider_call_duration_seconds` + `provider_call_errors_total`) | All provider calls | 30d rolling | 99.5% | Integrations on-call | Provider-declared maintenance windows |
+
+### Error budgets
+
+Error budgets distinguish **user-visible failure** from **recoverable internal retry**:
+
+- **User-visible failure** consumes the error budget. It is any request or mutation that
+  returns an error to the caller, fails to reach finality, or produces an incorrect result
+  after all bounded retries are exhausted.
+- **Recoverable internal retry** does **not** consume the error budget. It is a transient
+  dependency error that is retried within the bounded retry policy and ultimately succeeds.
+  Retries are tracked separately (`*_retry_total`) so retry storms remain observable without
+  masking real failures.
+
+Retry behavior is bounded per dependency and per mutation. No automated retry, alert, or
+remediation path may repeat a financial mutation; mutations are idempotent and any replay
+must be an explicit, operator-initiated action.
+
+### Alerts and escalation
+
+Alerts are emitted with actionable dependency context (dependency name, affected journey,
+current burn rate against the error budget, and the failing event source) and route to the
+owners named above. Escalation ownership follows the on-call rotation for the owning team,
+with the Ledger owner paged for mutation finality breaches and the Data platform on-call
+paged for PostgreSQL/Redis availability breaches.
+
+### Breach review
+
+An SLO breach (error budget exhausted or burn rate above the alert threshold) triggers a
+documented change/reliability review. The review records the dependency, the affected
+journey, the contributing failures versus recoverable retries, and any change or capacity
+adjustment required. No automated action may repeat a financial mutation as part of
+remediation.
+
+### Verification
+
+Metric queries for each SLO are validated against synthetic success/failure data, and at
+least one dependency outage (e.g. Redis or Stellar RPC) is exercised in the
+fault-injection suite to confirm that user-visible failures consume the error budget while
+recoverable retries do not.
 ## Webhook Consumer Conformance Kit
 
 Operators and partner integrators can certify a webhook consumer without sending real

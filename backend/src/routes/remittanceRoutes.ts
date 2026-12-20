@@ -5,7 +5,12 @@ import {
   getRemittance,
   submitRemittanceTransaction,
 } from '../controllers/remittanceController.js';
-import { requireJwtAuth, requireScopes } from '../middleware/jwtAuth.js';
+import {
+  listCorridorsHandler,
+  getCorridorHandler,
+  publishCorridorVersionHandler,
+} from '../controllers/corridorController.js';
+import { requireJwtAuth, requireRoles, requireScopes } from '../middleware/jwtAuth.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
 import { validate } from '../middleware/validation.js';
 import { abuseTelemetryGuard } from '../middleware/abuseTelemetry.js';
@@ -142,6 +147,10 @@ router.get(
   validate(getRemittancesSchema),
   getRemittances,
 );
+
+router.get('/corridors', listCorridorsHandler);
+router.get('/corridors/:corridorId', getCorridorHandler);
+router.post('/corridors', requireJwtAuth, requireRoles('admin'), publishCorridorVersionHandler);
 
 /**
  * @swagger

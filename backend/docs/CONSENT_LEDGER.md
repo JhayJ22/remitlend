@@ -225,6 +225,36 @@ financial side effects occur.
 Recurring-instruction storage is additive (new table + consent linkage). No existing
 `consent_ledger` rows are modified; existing grants remain valid. The `remittance_analytics`
 purpose is reused for instruction consent, so no new purpose CHECK constraint is required.
+## Decision replay snapshots (Issue #986)
+
+Scoring decisions pin their replay to immutable source snapshots so a replay is
+reproducible even after source features, verification statuses, or correction
+records change. Each decision record identifies:
+
+- `policy_version` / `model_version` used at decision time
+- `input_snapshot_ids` — immutable references to the exact feature values and
+  source versions consumed
+- `source_timestamps` — when each source value was captured
+- `correction_state` — whether the decision used original or corrected inputs
+
+Replay mode is explicit:
+
+| Mode | Behavior |
+|---|---|
+| `historical_as_decided` | Deterministically reproduces the original output from the pinned snapshots without querying mutable current values. |
+| `recomputed_with_current_corrections` | Clearly labeled; reads current corrected data and never overwrites the original decision. |
+
+### Retention and consent compliance
+
+Snapshots are subject to the same data-purpose controls as the underlying data:
+
+- Snapshot retention follows the retention window of the purpose that produced
+  the decision (e.g. `credit_score_processing`).
+- When a user revokes consent for a purpose, snapshots tied to that purpose are
+  deleted or anonymized per the existing retention policy; historical replay of
+  an unavailable snapshot fails explicitly rather than falling back to mutable
+  current values.
+- Consent/retention expiry is enforced before a snapshot is served to a replay.
 
 ---
 
