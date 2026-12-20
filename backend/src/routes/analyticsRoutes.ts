@@ -14,6 +14,7 @@ import {
 import { createSwrCacheMiddleware } from '../middleware/swrCacheMiddleware.js';
 import { CacheKeys } from '../utils/cacheKeys.js';
 import { ANALYTICS_BUCKETS, computeProtocolStats, computeExceptionSummary } from '../services/analyticsService.js';
+import cohortAnalyticsRouter from './cohortAnalyticsRoutes.js';
 
 const router = Router();
 
@@ -293,5 +294,8 @@ router.get(
  *         description: No valid signing key configured
  */
 router.get('/reports/verification-key', asyncHandler(getAnalyticsExportVerificationKey));
+
+// ── Cohort analytics (#734) ────────────────────────────────────────────────────
+router.use(cohortAnalyticsRouter);
 
 export default router;
