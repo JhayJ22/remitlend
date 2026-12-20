@@ -28,6 +28,7 @@ import statementRoutes from './routes/statementRoutes.js';
 import orphanedTxRoutes from './routes/orphanedTxRoutes.js';
 import { registerStatusRoutes } from './routes/statusRoutes.js';
 import internalRoutes from './routes/internalRoutes.js';
+import partnerSubmissionRoutes from './routes/partnerSubmissionRoutes.js';
 import { requireApiKey } from './middleware/auth.js';
 import { globalRateLimiter } from './middleware/rateLimiter.js';
 import { errorHandler } from './middleware/errorHandler.js';
@@ -578,6 +579,9 @@ app.use('/api/v1/users', userRoutes);
 
 // Internal service-to-service routes (HMAC-signed only)
 app.use('/api/internal', internalRoutes);
+
+// High-value partner submission routes (JWT + HMAC partner signing)
+app.use('/api/v1/partner', partnerSubmissionRoutes);
 
 mountSwaggerDocs(app);
 
