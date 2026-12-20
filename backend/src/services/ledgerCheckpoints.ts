@@ -42,3 +42,39 @@ export async function hasUnresolvedLedgerGaps(contract: string): Promise<boolean
     return false;
   }
 }
+
+/**
+ * Checkpoint reference reader used by incident evidence bundles (#867).
+ *
+ * Returns the most recent ledger checkpoint rows (bounded) as evidence
+ * references — read-only; never mutates checkpoint state.
+ */
+export const ledgerCheckpoints = {
+  async getRecentCheckpoints(limit = 10): Promise<
+    Array<{ contract: string; rangeStart: string; rangeEnd: string; status: string; createdAt: Date }>
+  > {
+    const result = await query(
+      `SELECT contract, range_start, range_end, status, created_at
+         FROM ledger_checkpoints
+        ORDER BY range_end DESC
+        LIMIT $1`,
+      [Math.min(Math.max(limit, 1), 50)],
+    );
+    return result.rows.map(
+      (row) =>
+        ({
+          contract: String(row.contract),
+          rangeStart: String(row.range_start),
+          rangeEnd: String(row.range_end),
+          status: String(row.status),
+          createdAt: new Date(row.created_at),
+        }) as {
+          contract: string;
+          rangeStart: string;
+          rangeEnd: string;
+          status: string;
+          createdAt: Date;
+        },
+    );
+  },
+};

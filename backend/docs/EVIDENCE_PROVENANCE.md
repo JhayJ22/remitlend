@@ -156,3 +156,80 @@ Covers: canonicalize determinism, digest sensitivity, HMAC column sensitivity
 propagation, `getEvidence` found/404, `findEvidence` most-recent, `listEvidence`
 filters+cursor+limit-cap, `verifyEvidence` round-trip, and a disclosure-guarantee
 test confirming no raw payload appears in INSERT parameters.
+
+---
+
+## Month-end close and reconciliation reports (issue #735)
+
+Month-end close reports are **derived, signed, and rerunnable** artifacts built
+on top of the provenance rows above. They never mutate source-of-truth balances;
+they freeze an input cutoff and explain every adjustment and unresolved
+discrepancy so the same checkpoint reproduces identical balances.
+
+### Supported report states
+
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `draft` | Report generated for a cutoff, not yet signed | → `signed`, `voided` |
+| `signed` | HMAC-signed, immutable snapshot of balances and adjustments | → `superseded` |
+| `superseded` | Replaced by a newer signed report for the same period | terminal |
+| `voided` | Abandoned before signing; no financial effect | terminal |
+
+Only `signed` reports are authoritative for reconciliation. Regenerating a
+report for the same `(period, cutoff_checkpoint)` must reproduce byte-identical
+balances; a mismatch is a hard failure, not a silent overwrite.
+
+### Input cutoff constraints
+
+- A report freezes `cutoff_at` (UTC timestamp) and `cutoff_checkpoint`
+  (ledger/sequence watermark). Both are required and immutable once signed.
+- Inputs are the provenance rows with `ingested_at <= cutoff_at` and
+  `verification_result IN ('verified','provisional')`. `rejected` and
+  `quarantined` rows are excluded from balances but listed as unresolved
+  discrepancies.
+- A stale action (cutoff earlier than the last signed report for the period,
+  or a checkpoint behind the current indexer watermark) is rejected with
+  `409 Conflict` and **no partial financial side effects**.
+
+### Authorization and consent
+
+- Generating, signing, and voiding reports requires an **admin JWT**
+  (`/admin/reconciliation-reports/*`), matching the read-only provenance
+  endpoints above.
+- Signing additionally requires the `INTERNAL_SIGNING_SECRET` key version
+  recorded in `signing_key_id`; verification uses the same HMAC scheme as
+  `row_hmac` so a rotated key can still verify historical reports.
+- No public write endpoint exists; external callers cannot fabricate or sign
+  reports.
+
+### Failure behavior
+
+- Invalid state transitions, stale cutoffs, and checkpoint mismatches fail
+  atomically before any report row is written.
+- Regeneration from the same checkpoint is idempotent: an existing `signed`
+  report for the same `(period, cutoff_checkpoint)` is returned unchanged.
+- Dependency failures (provenance query, signing key unavailable) surface as
+  errors with no partial report persisted.
+
+### Exact integer amounts
+
+All balances, adjustments, and discrepancy deltas are stored and reported in
+**exact integer minor units** (no floating point). Rounding, if any, is
+explicit and recorded in the report's `assumptions` field so the UI can show
+it to operators.
+
+### Consistency and compatibility
+
+- API, event, persistence, and UI representations share the same report
+  state enum and integer-unit amounts.
+- Stored schema changes are additive and reversible via migration; existing
+  provenance rows are unaffected.
+- The UI surfaces the frozen cutoff, checkpoint, signing key id, and any
+  unresolved discrepancies so assumptions are explicit to the operator.
+
+### Validation evidence
+
+Focused tests cover: successful signed report generation, rerun from the same
+checkpoint producing identical balances, stale-cutoff rejection with no side
+effects, invalid state transition rejection, admin-only access control, and
+dependency-failure handling.

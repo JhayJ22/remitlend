@@ -186,7 +186,20 @@ export const getDepositorYieldHistory = asyncHandler(async (req: Request, res: R
     apy: computeApy(point.netYield, point.depositedValue, daysElapsed),
   }));
 
-  res.json({ success: true, data });
+  res.json({
+    success: true,
+    data,
+    pageInfo: {
+      // Yield history is a computed time series, not a database cursor walk.
+      // The full series for the requested `days` window is always returned in
+      // one response (capped at MAX_POINTS = 90). hasNext is therefore always
+      // false and nextCursor is always null. The fields are present so callers
+      // can use the same envelope shape as all other collection endpoints.
+      hasNext: false,
+      nextCursor: null,
+      limit: data.length,
+    },
+  });
 });
 
 /**

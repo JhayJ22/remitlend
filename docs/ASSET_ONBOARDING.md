@@ -76,3 +76,29 @@ Responses: `201` with `{ success, asset }`; `400` on validation errors or if the
 ### Enforcement
 
 `approve_loan` (`buildApproveLoanTx`) and pool deposit (`buildDepositTx`) check the requested token against the allowlist and fail with `400 ASSET_NOT_SUPPORTED` if it is absent. The allowlist is read from `supported_assets` and cached in-process for 5 minutes; onboarding invalidates the cache on the handling instance, other instances pick up the change when their TTL expires.
+
+## On-chain Versioned Asset Onboarding & Retirement Lifecycle (#709, #714)
+
+`LendingPool` enforces a versioned, auditable state machine per token address:
+
+```
+Proposed -> Reviewed -> Enabled <-> Restricted (wind-down) -> Retired (terminal)
+```
+
+| State | New deposits | Withdrawals & repayments | Allowed transitions |
+|---|---|---|---|
+| `Proposed` | Blocked (`AssetNotEnabled`) | N/A | `review_asset` -> `Reviewed` |
+| `Reviewed` | Blocked (`AssetNotEnabled`) | N/A | `enable_asset` -> `Enabled` |
+| `Enabled` | Allowed | Allowed | `restrict_asset` -> `Restricted` |
+| `Restricted` | Blocked (`AssetNotEnabled`) | Allowed (wind-down) | `enable_asset` (recover) or `retire_asset` -> `Retired` |
+| `Retired` | Blocked (`AssetNotEnabled`) | N/A | Terminal (`AssetAlreadyRetired` on repeat calls) |
+
+### Hardened Retirement Preconditions (#714)
+
+`retire_asset(token, pending_withdrawals, reason)` fails closed with `PoolError::AssetHasOutstandingLiabilities` unless ALL of the following hold:
+1. Asset is in `Restricted` wind-down state (`InvalidAssetTransition` otherwise; `AssetAlreadyRetired` if already `Retired`).
+2. `total_shares == 0` and `total_managed_assets == 0` (no active LP balances or reserved liquidity).
+3. `total_outstanding == 0` (no open loans backed by the asset).
+4. `pending_withdrawals == 0` (no queued/pending withdrawal obligations).
+
+Operators can inspect readiness via `check_asset_retirement_readiness(token, pending_withdrawals)` and audit immutable transitions via `get_asset_lifecycle_history(token, cursor, limit)`.

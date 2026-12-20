@@ -84,9 +84,16 @@ export const requireJwtAuth = async (
     const result = await authenticateApiKey(token);
     if (result.status !== 'valid') {
       res.set('WWW-Authenticate', 'Bearer error="invalid_token"');
-      throw AppError.unauthorized(
-        result.status === 'expired' ? 'API key has expired' : 'Invalid API key',
-      );
+      res.set('Cache-Control', 'no-store');
+      const messages: Record<Exclude<typeof result.status, 'valid'>, string> = {
+        expired: 'API key has expired',
+        revoked: 'API key has been revoked',
+        suspended: 'API key is suspended',
+        rotated: 'API key has been rotated',
+        audience_mismatch: 'API key is not valid for this audience',
+        unknown: 'Invalid API key',
+      };
+      throw AppError.unauthorized(messages[result.status]);
     }
     const { key } = result;
     const role = resolveRoleForWallet(key.owner);

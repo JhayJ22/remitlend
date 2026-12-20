@@ -1,0 +1,57 @@
+{
+  "defaultNetwork": "TESTNET",
+  "networks": {
+    "TESTNET": {
+      "network": "TESTNET",
+      "networkUrl": "https://horizon-testnet.stellar.org",
+      "networkPassphrase": "Test SDF Network ; September 2015",
+      "sorobanRpcUrl": "https://soroban-testnet.stellar.org"
+    },
+    "PUBLIC": {
+      "network": "PUBLIC",
+      "networkUrl": "https://horizon.stellar.org",
+      "networkPassphrase": "Public Global Stellar Network ; October 2015",
+      "sorobanRpcUrl": "https://mainnet.sorobanrpc.com"
+    },
+    "FUTURENET": {
+      "network": "FUTURENET",
+      "networkUrl": "https://horizon-futurenet.stellar.org",
+      "networkPassphrase": "Test SDF Future Network ; October 2022",
+      "sorobanRpcUrl": "https://rpc-futurenet.stellar.org"
+    },
+    "STANDALONE": {
+      "network": "STANDALONE",
+      "networkUrl": "http://localhost:8000",
+      "networkPassphrase": "Standalone Network ; Separate from SDF",
+      "sorobanRpcUrl": "http://localhost:8000/soroban/rpc"
+    }
+  },
+  "accounts": {
+    "borrower": {
+      "seedByte": 1,
+      "balances": [
+        { "symbol": "USDC", "amount": "5000.00", "usdValue": 5000 },
+        { "symbol": "XLM", "amount": "100.00", "usdValue": 12.5 }
+      ]
+    },
+    "lender": {
+      "seedByte": 2,
+      "balances": [
+        { "symbol": "USDC", "amount": "1000.00", "usdValue": 1000 },
+        { "symbol": "XLM", "amount": "250.00", "usdValue": 31.25 }
+      ]
+    },
+    "admin": {
+      "seedByte": 3,
+      "balances": [
+        { "symbol": "USDC", "amount": "10000.00", "usdValue": 10000 },
+        { "symbol": "XLM", "amount": "500.00", "usdValue": 62.5 }
+      ]
+    }
+  },
+  "preSignedTransactions": {
+    "default": {
+      "txHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}

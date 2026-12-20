@@ -10,6 +10,18 @@ import {
   submitPoolTransaction,
 } from '../controllers/poolController.js';
 import {
+  getLenderMandate,
+  proposeLenderMandate,
+  approveLenderMandate,
+  validateLenderAllocation,
+} from '../controllers/lenderMandateController.js';
+import { getDepositorDiversification } from '../controllers/lenderDiversificationController.js';
+import {
+  approveMandateSchema,
+  proposeMandateSchema,
+  validateAllocationSchema,
+} from '../schemas/lenderMandateSchemas.js';
+import {
   requireLender,
   requireJwtAuth,
   requireScopes,
@@ -373,6 +385,65 @@ router.post(
   validateBody(submitTxSchema),
   idempotencyMiddleware,
   submitPoolTransaction,
+);
+
+/**
+ * Lender investment mandate endpoints (#683)
+ */
+router.get(
+  '/depositor/:address/mandate',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  getLenderMandate,
+);
+
+router.post(
+  '/depositor/:address/mandate/propose',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('write:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  validateBody(proposeMandateSchema),
+  proposeLenderMandate,
+);
+
+router.post(
+  '/depositor/:address/mandate/approve',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('write:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  validateBody(approveMandateSchema),
+  approveLenderMandate,
+);
+
+router.post(
+  '/depositor/:address/mandate/validate',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  validateBody(validateAllocationSchema),
+  validateLenderAllocation,
+);
+
+/**
+ * Portfolio diversification and concentration view (#685)
+ */
+router.get(
+  '/depositor/:address/diversification',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  getDepositorDiversification,
 );
 
 export default router;

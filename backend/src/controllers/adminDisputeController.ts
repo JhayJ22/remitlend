@@ -122,6 +122,14 @@ export const listLoanDisputes = asyncHandler(async (req, res) => {
     data: {
       items: disputes,
     },
+    pageInfo: {
+      hasNext,
+      nextCursor,
+      snapshotSeq: actualSnapshotSeq.toString(),
+      limit,
+      totalAtSnapshot,
+    },
+    // Deprecated: use pageInfo instead
     page: {
       next_cursor: nextCursor,
       snapshot_seq: actualSnapshotSeq.toString(),
