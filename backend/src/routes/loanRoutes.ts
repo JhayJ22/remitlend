@@ -18,6 +18,10 @@ import {
   submitTransaction,
 } from '../controllers/loanController.js';
 import { getLoanEvents } from '../controllers/indexerController.js';
+import {
+  getBorrowerAnnualSummary,
+  exportBorrowerAnnualSummary,
+} from '../controllers/borrowerAnnualSummaryController.js';
 import { requireJwtAuth, requireScopes, requireWalletOwnership } from '../middleware/jwtAuth.js';
 import { requireLoanBorrowerAccess, requireLoanOwner } from '../middleware/loanAccess.js';
 import { validate, validateBody, validateParams, validateQuery } from '../middleware/validation.js';
@@ -805,6 +809,35 @@ router.post(
   idempotencyMiddleware,
   abuseTelemetryGuard('loan_submit'),
   submitTransaction,
+);
+
+/**
+ * Annual borrower activity and interest summary (#682)
+ */
+router.get(
+  '/borrower/:borrower/annual-summary',
+  requireJwtAuth,
+  requireScopes('read:loans'),
+  validateParams(borrowerParamSchema),
+  requireWalletOwnership('borrower'),
+  (req, _res, next) => {
+    req.params.address = req.params.borrower;
+    next();
+  },
+  getBorrowerAnnualSummary,
+);
+
+router.get(
+  '/borrower/:borrower/annual-summary/export',
+  requireJwtAuth,
+  requireScopes('read:loans'),
+  validateParams(borrowerParamSchema),
+  requireWalletOwnership('borrower'),
+  (req, _res, next) => {
+    req.params.address = req.params.borrower;
+    next();
+  },
+  exportBorrowerAnnualSummary,
 );
 
 export default router;
