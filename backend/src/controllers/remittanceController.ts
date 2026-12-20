@@ -15,8 +15,18 @@ import logger from '../utils/logger.js';
  * with Freighter wallet. Returns XDR for preview and signing.
  */
 export const createRemittance = asyncHandler(async (req: Request, res: Response) => {
-  const { recipientAddress, amount, fromCurrency, toCurrency, memo, corridorId, corridorVersion } =
-    req.body;
+  const {
+    recipientAddress,
+    amount,
+    fromCurrency,
+    toCurrency,
+    memo,
+    corridorId,
+    corridorVersion,
+    kycTier,
+    fxQuoteId,
+    tariffVersion,
+  } = req.body;
 
   // Get sender address from JWT (added by requireJwtAuth middleware)
   const senderAddress = req.user?.publicKey;
@@ -32,6 +42,8 @@ export const createRemittance = asyncHandler(async (req: Request, res: Response)
     currency: fromCurrency,
     corridorId,
     corridorVersion,
+    fxQuoteId,
+    tariffVersion,
   });
 
   const remittance = await remittanceService.createRemittance({
@@ -43,6 +55,9 @@ export const createRemittance = asyncHandler(async (req: Request, res: Response)
     senderAddress,
     corridorId,
     corridorVersion,
+    kycTier,
+    fxQuoteId,
+    tariffVersion,
   });
 
   res.status(201).json({

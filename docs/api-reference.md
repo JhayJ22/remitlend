@@ -1852,6 +1852,54 @@ Authorization: Bearer <ADMIN_JWT_TOKEN>
 }
 ```
 
+#### POST /api/v1/remittances/quotes
+
+Create a time-bounded FX quote with quote source, scaled rate, and spread (#663).
+
+#### GET /api/v1/remittances/quotes/{quoteId}
+
+Fetch an FX quote by ID (reports `expired` once past `expiresAt`).
+
+#### POST /api/v1/remittances/quotes/{quoteId}/reconcile
+
+Reconcile an authorized FX quote with the realized settlement rate and payout amount (admin only).
+
+#### GET /api/v1/remittances/corridors/{corridorId}/fee-disclosure
+
+Calculate an explainable fee disclosure (platform, provider, network, FX) from the versioned corridor tariff (#667).
+
+#### POST /api/v1/remittances/corridors/{corridorId}/tariffs
+
+Publish a new immutable tariff version for a corridor (admin only).
+
+#### GET /api/v1/remittances/corridors/{corridorId}/providers
+
+List corridor-scoped payout providers and their health status (#665).
+
+#### PATCH /api/v1/remittances/corridors/{corridorId}/providers/{providerId}/health
+
+Update payout provider health status (`healthy` | `degraded` | `outage`, admin only).
+
+#### POST /api/v1/remittances/{id}/payout/failover
+
+Initiate or safely fail over a payout attempt for a remittance; blocks ambiguous in-flight or settled transfers (#665).
+
+#### POST /api/v1/remittances/{id}/payout/attempts/{attemptId}/transition
+
+Transition a payout attempt state (`submitted`, `ambiguous_in_flight`, `settled`, `failed_retryable`, `failed_terminal`, admin only).
+
+#### POST /api/v1/admin/proof-review/dedup/resolve
+
+Resolve equivalent transfer evidence deterministically across providers while retaining all provenance (admin only, #668).
+
+#### GET /api/v1/admin/proof-review/dedup/{dedupKey}
+
+Inspect a deduplication group and all retained provenance records (admin only).
+
+#### POST /api/v1/admin/proof-review/dedup/{dedupKey}/credit
+
+Apply credit at most once per deduplication group, preventing double credit (admin only).
+
 #### GET /api/v1/admin/proof-review/freshness-policies
 
 List source-type evidence freshness policies (`2026-12-01.v1`). Requires admin JWT.

@@ -12,6 +12,7 @@ import {
   type ConflictCaseStatus,
   type ConflictType,
 } from '../services/proofReviewQueueService.js';
+import { evidenceDeduplicationService } from '../services/evidenceDeduplicationService.js';
 
 /** GET /api/admin/proof-review/freshness-policies */
 export const listFreshnessPoliciesHandler = asyncHandler(
@@ -118,6 +119,50 @@ export const recordReviewDecisionHandler = asyncHandler(
     });
 
     res.status(result.idempotentReplay ? 200 : 201).json({
+      success: true,
+      data: result,
+    });
+  },
+);
+
+/** POST /api/admin/proof-review/dedup/resolve (#668) */
+export const resolveDuplicateEvidenceHandler = asyncHandler(
+  async (req: Request, res: Response): Promise<void> => {
+    const group = await evidenceDeduplicationService.resolveEvidence(req.body);
+    res.status(200).json({
+      success: true,
+      data: group,
+    });
+  },
+);
+
+/** GET /api/admin/proof-review/dedup/:dedupKey (#668) */
+export const getDedupGroupHandler = asyncHandler(
+  async (req: Request, res: Response): Promise<void> => {
+    const dedupKey = String(req.params.dedupKey ?? '');
+    if (!dedupKey) {
+      throw AppError.badRequest('dedupKey is required');
+    }
+    const group = await evidenceDeduplicationService.getDedupGroup(dedupKey);
+    res.json({
+      success: true,
+      data: group,
+    });
+  },
+);
+
+/** POST /api/admin/proof-review/dedup/:dedupKey/credit (#668) */
+export const applyDedupCreditHandler = asyncHandler(
+  async (req: Request, res: Response): Promise<void> => {
+    const dedupKey = String(req.params.dedupKey ?? '');
+    const headerKey = req.header('Idempotency-Key');
+    const idempotencyKey =
+      typeof req.body.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+        ? req.body.idempotencyKey.trim()
+        : headerKey?.trim() || '';
+
+    const result = await evidenceDeduplicationService.applyCreditOnce(dedupKey, idempotencyKey);
+    res.status(result.alreadyCredited ? 200 : 201).json({
       success: true,
       data: result,
     });

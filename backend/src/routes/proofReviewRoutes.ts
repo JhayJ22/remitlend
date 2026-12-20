@@ -6,6 +6,9 @@ import {
   listConflictCasesHandler,
   getConflictCaseHandler,
   recordReviewDecisionHandler,
+  resolveDuplicateEvidenceHandler,
+  getDedupGroupHandler,
+  applyDedupCreditHandler,
 } from '../controllers/proofReviewController.js';
 
 const router = Router();
@@ -24,6 +27,14 @@ router.post(
   requireJwtAuth,
   requireRoles('admin'),
   recordReviewDecisionHandler,
+);
+router.post('/dedup/resolve', requireJwtAuth, requireRoles('admin'), resolveDuplicateEvidenceHandler);
+router.get('/dedup/:dedupKey', requireJwtAuth, requireRoles('admin'), getDedupGroupHandler);
+router.post(
+  '/dedup/:dedupKey/credit',
+  requireJwtAuth,
+  requireRoles('admin'),
+  applyDedupCreditHandler,
 );
 
 export default router;

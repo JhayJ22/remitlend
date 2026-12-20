@@ -10,6 +10,57 @@
 
 export type CorridorStatus = "active" | "deprecated" | "retired";
 export type ProviderAvailabilityStatus = "available" | "degraded" | "unavailable";
+export type FxQuoteStatus = "active" | "authorized" | "settled" | "expired" | "cancelled";
+export type PayoutAttemptState =
+  | "pre_submission"
+  | "submitted"
+  | "ambiguous_in_flight"
+  | "settled"
+  | "failed_retryable"
+  | "failed_terminal";
+
+export interface FxQuote {
+  id: string;
+  corridorId: string | null;
+  corridorVersion: number | null;
+  sendCurrency: string;
+  payoutCurrency: string;
+  sendAmountMinor: string;
+  quoteSource: string;
+  quotedRateScaled: string;
+  rateScale: string;
+  spreadBps: number;
+  quotedPayoutMinor: string;
+  status: FxQuoteStatus;
+  expiresAt: string;
+  realizedRateScaled: string | null;
+  realizedPayoutMinor: string | null;
+  rateVarianceBps: number | null;
+}
+
+export interface FeeLineItem {
+  component: "platform" | "provider" | "network" | "fx";
+  label: string;
+  fixedMinor: string;
+  rateBps: number;
+  amountMinor: string;
+}
+
+export interface FeeDisclosure {
+  tariffId: string;
+  corridorId: string;
+  tariffVersion: number;
+  currency: string;
+  sendAmountMinor: string;
+  platformFeeMinor: string;
+  providerFeeMinor: string;
+  networkFeeMinor: string;
+  fxFeeMinor: string;
+  totalFeeMinor: string;
+  totalPayableMinor: string;
+  breakdown: FeeLineItem[];
+  reconciles: boolean;
+}
 
 export interface CorridorCatalogEntry {
   corridorId: string;

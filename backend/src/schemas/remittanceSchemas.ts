@@ -35,6 +35,14 @@ export const createRemittanceSchema = z.object({
       .positive()
       .optional()
       .describe('Expected corridor catalog version'),
+    kycTier: z.enum(['basic', 'standard', 'enhanced']).optional().describe('Caller KYC tier'),
+    fxQuoteId: z.string().uuid().optional().describe('Authorized FX quote ID'),
+    tariffVersion: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('Expected corridor tariff version'),
   }),
 });
 
