@@ -75,6 +75,7 @@ export const getPoolStats = asyncHandler(async (_req: Request, res: Response) =>
       totalDeposits,
       totalOutstanding,
       utilizationRate: parseFloat(utilizationRate.toFixed(4)),
+      utilizationBps: Math.round(utilizationRate * 10_000),
       apy: ANNUAL_APY,
       activeLoansCount,
       poolTokenAddress: process.env.POOL_TOKEN_ADDRESS,

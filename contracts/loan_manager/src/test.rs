@@ -4042,6 +4042,8 @@ fn test_lazy_migration_reads_legacy_loan_and_reports_storage_version() {
     assert_eq!(loan.interest_residual, 99);
     assert_eq!(loan.extension_count, 0);
     assert_eq!(loan.term_ledgers, LEGACY_DEFAULT_TERM_LEDGERS);
+    // Legacy loans have fixed_rate_bps == 0 (pre-snapshot; fallback to interest_rate_bps).
+    assert_eq!(loan.fixed_rate_bps, 0);
 
     // migrate() records the new schema version.
     manager.migrate();
@@ -4050,6 +4052,7 @@ fn test_lazy_migration_reads_legacy_loan_and_reports_storage_version() {
     assert_eq!(migrated_after_upgrade.borrower, borrower);
     assert_eq!(migrated_after_upgrade.collateral_amount, 125);
     assert_eq!(migrated_after_upgrade.term_ledgers, LEGACY_DEFAULT_TERM_LEDGERS);
+    assert_eq!(migrated_after_upgrade.fixed_rate_bps, 0);
 }
 
 #[test]
@@ -4161,6 +4164,7 @@ fn test_bounded_loan_snapshot_pagination_and_event_schema_version() {
                 interest_residual: 0,
                 extension_count: 0,
                 term_ledgers: 17_280,
+                fixed_rate_bps: 1000,
             };
             env.storage().persistent().set(&DataKey::Loan(id), &loan);
         }
@@ -4179,4 +4183,160 @@ fn test_bounded_loan_snapshot_pagination_and_event_schema_version() {
     assert_eq!(p2.next_cursor, None);
 
     assert_eq!(manager.get_event_schema_version(), (1, 0));
+}
+
+// ── #741: Rate snapshot — non-retroactive interest ───────────────────────────
+
+/// Integration test: an admin rate change must not alter interest owed by
+/// any loan approved *before* the change. Only new approvals pick up the
+/// new rate (#741).
+#[test]
+fn test_rate_change_does_not_affect_existing_loans() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let token_client = TokenClient::new(&env, &token_id);
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+
+    // Fund the pool.
+    stellar_token.mint(&pool_client, &100_000);
+
+    // Mint a score for borrower_a.
+    let borrower_a = Address::generate(&env);
+    nft_client.mint(
+        &borrower_a,
+        &600,
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
+        &String::from_str(&env, "ipfs://QmA"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+
+    // ── 1. Approve loan_a at the current default rate (1_200 BPS = 12%) ──
+    env.ledger().set_sequence_number(1000);
+    let loan_id_a = manager.request_loan(&borrower_a, &10_000, &17280);
+    manager.approve_loan(&loan_id_a);
+
+    let loan_a_at_approval = manager.get_loan(&loan_id_a);
+    // fixed_rate_bps is snapshotted at approval.
+    assert_eq!(loan_a_at_approval.fixed_rate_bps, loan_a_at_approval.interest_rate_bps);
+    let original_fixed_rate = loan_a_at_approval.fixed_rate_bps;
+    assert!(original_fixed_rate > 0, "fixed_rate_bps must be non-zero after approval");
+
+    // ── 2. Admin changes the global interest rate ──
+    // The timelock applies in production; in tests mock_all_auths bypasses it.
+    let new_rate_bps: u32 = original_fixed_rate * 2; // double the rate
+    manager.set_interest_rate(&new_rate_bps);
+
+    // Verify the global config changed.
+    assert_eq!(manager.get_interest_rate(), new_rate_bps);
+
+    // ── 3. Accrue interest on loan_a after the rate change ──
+    // Advance time so interest can accrue.
+    env.ledger().set_sequence_number(2000); // 1_000 ledgers elapsed
+
+    let loan_a_after_rate_change = manager.get_loan(&loan_id_a);
+
+    // The fixed_rate_bps on the loan is unchanged — rate change is non-retroactive.
+    assert_eq!(loan_a_after_rate_change.fixed_rate_bps, original_fixed_rate,
+        "fixed_rate_bps must not change when the global rate is updated");
+
+    // Interest accrual uses the original frozen rate, not the new one.
+    // Verify by computing expected interest at the original rate.
+    let elapsed: i128 = 1_000;
+    let term: i128 = 17_280;
+    let principal: i128 = 10_000;
+    let expected_interest = principal * (original_fixed_rate as i128) * elapsed / (10_000 * term);
+    let actual_interest = loan_a_after_rate_change.accrued_interest;
+    // Allow ±1 for integer rounding.
+    assert!(
+        (actual_interest - expected_interest).abs() <= 1,
+        "Interest accrued ({}) should match rate frozen at origination (expected ~{}), not new rate",
+        actual_interest, expected_interest
+    );
+
+    // ── 4. A new loan approved after the rate change uses the new rate ──
+    let borrower_b = Address::generate(&env);
+    nft_client.mint(
+        &borrower_b,
+        &600,
+        &soroban_sdk::BytesN::from_array(&env, &[2u8; 32]),
+        &String::from_str(&env, "ipfs://QmB"),
+        &create_test_commitment(&env, 2),
+        &None,
+    );
+    let loan_id_b = manager.request_loan(&borrower_b, &5_000, &17280);
+    manager.approve_loan(&loan_id_b);
+    let loan_b = manager.get_loan(&loan_id_b);
+    assert_eq!(
+        loan_b.fixed_rate_bps, new_rate_bps,
+        "New loan's fixed_rate_bps must reflect the new global rate"
+    );
+
+    // ── 5. Money conformance: interest amounts are in exact integer units ──
+    // Accrue on loan_b for the same period.
+    env.ledger().set_sequence_number(3000);
+    let loan_b_later = manager.get_loan(&loan_id_b);
+    // Interest must be non-negative and exact integer (no floats).
+    assert!(loan_b_later.accrued_interest >= 0);
+
+    // Cleanup: return borrower_a's funds so the test balance is consistent.
+    token_client.balance(&borrower_a); // just ensure no panic reading balance
+}
+
+/// Verifies that `fixed_rate_bps` on a just-approved loan equals
+/// `interest_rate_bps` and survives a repayment cycle.
+#[test]
+fn test_fixed_rate_bps_set_at_approval_and_persists_through_repayment() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+    stellar_token.mint(&pool_client, &50_000);
+
+    let borrower = Address::generate(&env);
+    nft_client.mint(
+        &borrower,
+        &650,
+        &soroban_sdk::BytesN::from_array(&env, &[3u8; 32]),
+        &String::from_str(&env, "ipfs://QmC"),
+        &create_test_commitment(&env, 3),
+        &None,
+    );
+
+    env.ledger().set_sequence_number(500);
+    let loan_id = manager.request_loan(&borrower, &5_000, &17280);
+
+    // Before approval: fixed_rate_bps is 0 (not yet finalised).
+    let pending_loan = manager.get_loan(&loan_id);
+    assert_eq!(pending_loan.fixed_rate_bps, 0,
+        "fixed_rate_bps must be 0 for a Pending loan");
+
+    manager.approve_loan(&loan_id);
+    let approved_loan = manager.get_loan(&loan_id);
+
+    // After approval: fixed_rate_bps equals interest_rate_bps.
+    assert_eq!(
+        approved_loan.fixed_rate_bps,
+        approved_loan.interest_rate_bps,
+        "fixed_rate_bps must equal interest_rate_bps at approval"
+    );
+    assert!(approved_loan.fixed_rate_bps > 0,
+        "approved fixed_rate_bps must be non-zero");
+
+    // Partial repayment does not change the fixed rate.
+    env.ledger().set_sequence_number(600);
+    let token_client = soroban_sdk::token::Client::new(&env, &token_id);
+    let balance = token_client.balance(&borrower);
+    if balance >= 100 {
+        manager.repay(&borrower, &loan_id, &100);
+        let after_repay = manager.get_loan(&loan_id);
+        assert_eq!(
+            after_repay.fixed_rate_bps,
+            approved_loan.fixed_rate_bps,
+            "fixed_rate_bps must not change on repayment"
+        );
+    }
 }

@@ -64,6 +64,8 @@ pub enum PoolError {
     InvalidAssetConfig = 27,
     /// Pagination limit must be in `1..=MAX_SNAPSHOT_PAGE_SIZE` (#710).
     InvalidPageLimit = 28,
+    /// Approving this loan would push utilization above `max_utilization_bps` (#740).
+    UtilizationExceeded = 29,
 }
 
 /// Versioned on-chain lifecycle states for pool assets (#709, #714).
@@ -311,6 +313,8 @@ pub enum DataKey {
     TokenDepositorAt(Address, u32),
     /// (token, provider) → whether provider has been appended to `TokenDepositorAt` (#710)
     TokenDepositorIndexed(Address, Address),
+    /// token → maximum utilization in basis points (default 9000 = 90%) (#740)
+    MaxUtilizationBps(Address),
 }
 
 #[contracttype]
@@ -352,6 +356,10 @@ impl LendingPool {
     /// minted shares down to zero.
     const VIRTUAL_SHARES: i128 = 1_000; // 10^3
     const VIRTUAL_ASSETS: i128 = 1_000; // 10^3
+    /// Default maximum utilization in basis points: 90% (#740).
+    const DEFAULT_MAX_UTILIZATION_BPS: u32 = 9_000;
+    /// Hard ceiling on max_utilization_bps: 100% (no over-commitment). (#740).
+    const MAX_UTILIZATION_BPS_CEIL: u32 = 10_000;
 
     // ── TTL helpers ───────────────────────────────────────────────────────
 
@@ -992,6 +1000,94 @@ impl LendingPool {
 
         deposit_cap_updated(&env, token, old_max, max);
         Ok(())
+    }
+
+    // ── Utilization ceiling (#740) ────────────────────────────────────────
+
+    fn read_max_utilization_bps(env: &Env, token: &Address) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxUtilizationBps(token.clone()))
+            .unwrap_or(Self::DEFAULT_MAX_UTILIZATION_BPS)
+    }
+
+    /// Set the maximum utilization ceiling for `token` in basis points.
+    ///
+    /// Must be in `1..=10_000`. Setting to 10_000 (100%) effectively disables
+    /// the ceiling. Changes to this value should go through the loan_manager
+    /// timelock before this setter is called (#740).
+    pub fn set_max_utilization_bps(
+        env: Env,
+        token: Address,
+        bps: u32,
+    ) -> Result<(), PoolError> {
+        Self::admin(&env).require_auth();
+        if bps == 0 || bps > Self::MAX_UTILIZATION_BPS_CEIL {
+            return Err(PoolError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxUtilizationBps(token.clone()), &bps);
+        Self::bump_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Current utilization of the `token` pool in basis points.
+    ///
+    /// Returns `total_outstanding * 10_000 / total_deposits`, floored to
+    /// the nearest BPS. Returns 0 when total_deposits is zero.
+    pub fn get_utilization(env: Env, token: Address) -> u32 {
+        let total_deposits = Self::total_deposits(&env, &token);
+        if total_deposits <= 0 {
+            return 0;
+        }
+        let outstanding = Self::read_total_outstanding(&env, &token);
+        if outstanding <= 0 {
+            return 0;
+        }
+        let numerator = outstanding
+            .checked_mul(10_000)
+            .expect("utilization overflow");
+        money::round_div(numerator, total_deposits, money::RoundingMode::Floor)
+            .expect("utilization overflow") as u32
+    }
+
+    /// Check whether disbursing `loan_amount` would push utilization above the
+    /// ceiling. Returns `PoolError::UtilizationExceeded` if it would.
+    ///
+    /// Called by `loan_manager::approve_loan` before disbursement (#740).
+    pub fn check_utilization_ceiling(
+        env: Env,
+        token: Address,
+        loan_amount: i128,
+    ) -> Result<(), PoolError> {
+        let total_deposits = Self::total_deposits(&env, &token);
+        if total_deposits <= 0 {
+            return Err(PoolError::UtilizationExceeded);
+        }
+        let outstanding = Self::read_total_outstanding(&env, &token);
+        let new_outstanding = outstanding
+            .checked_add(loan_amount)
+            .expect("outstanding overflow");
+        let max_bps = Self::read_max_utilization_bps(&env, &token) as i128;
+        // Exceeds ceiling iff new_outstanding * 10_000 > max_bps * total_deposits
+        let lhs = new_outstanding
+            .checked_mul(10_000)
+            .expect("utilization overflow");
+        let rhs = max_bps
+            .checked_mul(total_deposits)
+            .expect("utilization overflow");
+        if lhs > rhs {
+            Err(PoolError::UtilizationExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Bool variant of `check_utilization_ceiling` for cross-contract calls
+    /// from loan_manager, which cannot depend on `PoolError` at runtime (#740).
+    pub fn is_utilization_ok(env: Env, token: Address, loan_amount: i128) -> bool {
+        Self::check_utilization_ceiling(env, token, loan_amount).is_ok()
     }
 
     pub fn set_withdrawal_cooldown(env: Env, ledgers: u32) -> Result<(), PoolError> {
