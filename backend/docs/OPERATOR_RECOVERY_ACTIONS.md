@@ -148,6 +148,142 @@ Borrower and lender views report three distinct figures per payment:
 - **reversed** — the sum of compensating postings applied so far.
 - **unresolved** — amounts tied to exceptions still in `return_pending`,
   `dispute_open`, or `review_required`.
+## Read-Only Preview (Issue #985)
+
+Before executing a recovery action, operators can request a **read-only
+preview** that resolves the current operation state, the proposed action, the
+affected identifiers, and the preconditions that must hold for execution.
+
+### Guarantees
+
+- **No writes.** The preview endpoint performs no database writes, no state
+  transitions, and no external side effects. It is safe to call repeatedly.
+- **Estimates are labelled.** Any value that is computed rather than read from
+  authoritative state (e.g. projected row counts, expected event counts) is
+  explicitly marked as an estimate in the response.
+- **External dependencies are labelled.** Any precondition that depends on an
+  external system (indexer, RPC node, on-chain state) is listed under
+  `external_dependencies` with its current observed status. A dependency that
+  cannot be reached is reported as `unknown`, never as `ok`.
+- **No existence probing.** Unauthorized callers receive the same `403`/`404`
+  response regardless of whether the target record exists. Preview responses
+  minimize sensitive fields (no raw payloads, secrets, or PII beyond the
+  identifiers required to confirm the target).
+- **Not an authorization bypass.** A successful preview does not grant
+  permission to execute. Execution still requires the full JWT + scoped API
+  key + operator signature + approval reference controls described above.
+- **Not a state guarantee.** Mutable state may change between preview and
+  execution. The preview is advisory only.
+
+### Preview Version Binding
+
+Each preview response includes a short-lived `preview_version` (opaque token,
+TTL configurable, default 5 minutes) bound to:
+
+- the resolved operation state (record id, status, `payload_hash`),
+- the proposed action type and affected identifiers,
+- the preconditions evaluated at preview time.
+
+Execution requests must include the `preview_version` they were based on. The
+executor rejects a stale or mismatched preview (state changed, TTL expired, or
+`payload_hash` differs) with `409 Conflict` and a machine-readable
+`preview_stale` reason. On acceptance, execution **re-computes all
+authorization and state checks atomically** inside the same transaction that
+claims the `pending → executing` transition; the preview is never trusted as
+authorization.
+
+### Preview & Execution Audit
+
+Preview and execution are audited **separately** so that intent and effect can
+be correlated without conflating them:
+
+| Action | When |
+|---|---|
+| `OPERATOR_RECOVERY_PREVIEWED` | On `POST /recovery-actions/:id/preview` (read-only) |
+| `OPERATOR_RECOVERY_EXECUTING` | Immediately before executor runs |
+| `OPERATOR_RECOVERY_COMPLETED` | On success |
+| `OPERATOR_RECOVERY_FAILED` | On executor error |
+
+Both preview and execution audit entries record the **actor**, the **reason**
+(reason code + note), and a **correlation ID** so a preview can be linked to
+the execution it informed. Preview audit entries are written even though the
+preview itself performs no state writes to the recovery record.
+
+---
+
+## Dependency-Specific SLOs and Error Budgets (Issue #988)
+
+An overall API availability target hides whether failures originate in
+PostgreSQL, Redis, Stellar RPC, or an external provider. The objectives below
+are defined per dependency and per user-visible financial journey so that
+breaches point at the responsible system. Thresholds are derived from measured
+baselines and the existing capacity budgets (see `docs/CAPACITY_BUDGETS.md`),
+not chosen arbitrarily; when a baseline is not yet measured the target is
+marked `TBD (baseline pending)` and must not be enforced until measured.
+
+### SLI / SLO Definitions
+
+Each SLO names its **event source**, **denominator**, **window**, **owner**,
+and **excluded maintenance conditions**.
+
+| SLO | Journey / dependency | SLI (good events / denominator) | Event source | Window | Owner | Excluded maintenance |
+|---|---|---|---|---|---|---|
+| `slo.read.loan_state.availability` | Critical read: loan state fetch | successful `GET /loans/:id` (2xx, non-stale) / all requests | API access logs + `http_request_duration_seconds` | 30d rolling | `@backend-oncall` | Planned deploys, DB failover windows |
+| `slo.read.loan_state.latency` | Critical read latency | requests under p95 budget / all requests | `http_request_duration_seconds` histogram | 30d rolling | `@backend-oncall` | Planned deploys |
+| `slo.mutation.loan_disbursement.correctness` | Mutation: disbursement finality | disbursements reaching on-chain finality without manual reconciliation / all disbursement attempts | `loan_events` + `cross_contract_reconciliation` | 30d rolling | `@payments-oncall` | Chain halt / RPC provider outage declared incident |
+| `slo.mutation.repayment.finality` | Mutation: repayment finality | repayments confirmed on-chain and indexed / all repayment attempts | `loan_events` + indexer checkpoints | 30d rolling | `@payments-oncall` | Chain halt / RPC provider outage declared incident |
+| `slo.dep.postgres.availability` | Dependency: PostgreSQL | successful queries / all queries | `pg_stat_database` + app DB client metrics | 30d rolling | `@platform-oncall` | Planned failover, maintenance window |
+| `slo.dep.redis.availability` | Dependency: Redis | successful commands / all commands | Redis client metrics | 30d rolling | `@platform-oncall` | Planned cache flush / maintenance window |
+| `slo.dep.stellar_rpc.availability` | Dependency: Stellar RPC | successful RPC calls / all RPC calls | RPC client metrics | 30d rolling | `@platform-oncall` | Provider-declared maintenance |
+| `slo.dep.external_provider.availability` | Dependency: external provider | successful provider calls / all provider calls | provider client metrics | 30d rolling | `@integrations-oncall` | Provider-declared maintenance |
+
+Latency budgets for the read journeys are taken from the measured p95
+baseline recorded in the capacity budget; correctness/finality budgets are
+taken from the reconciliation discrepancy rate observed over the baseline
+window. Any SLO whose baseline is not yet measured is listed as
+`TBD (baseline pending)` and is excluded from alerting until a baseline is
+recorded.
+
+### Error Budgets: User-Visible Failure vs Recoverable Internal Retry
+
+Error budgets distinguish **user-visible failure** from **recoverable internal
+retry**. A request that fails internally but succeeds on a bounded retry is
+**not** counted against the user-visible error budget; it is counted against
+the dependency's internal retry budget instead.
+
+- **User-visible failure** — the caller observed an error or a stale/incorrect
+  result after all bounded retries were exhausted. Counted against the
+  journey's error budget.
+- **Recoverable internal retry** — an internal attempt failed but a bounded
+  retry succeeded within the retry budget. Counted against the dependency's
+  retry budget, not the user-visible budget.
+- **Bounded retry behavior** — retries are capped (max attempts and max
+  elapsed time) and use jittered backoff. A retry must never repeat a
+  financial mutation; mutations are idempotent by `Idempotency-Key` and are
+  never auto-retried past the first attempt without operator action.
+
+### Alerts and Escalation
+
+Alerts fire on error-budget burn rate and include actionable dependency
+context (which dependency, which journey, current burn rate, and the
+responsible owner). Escalation ownership follows the `Owner` column above;
+unowned or `TBD` SLOs do not page.
+
+### Breach Review and No Automated Financial Mutation
+
+An SLO breach opens a documented change/reliability review (linked from the
+incident) covering the breached SLO, the dependency context, and the
+remediation. **No automated action may repeat a financial mutation** —
+automated remediation is limited to read-only checks, cache refreshes, and
+operator-notification; any mutation retry requires a signed operator recovery
+action as described above.
+
+### Verification
+
+Metric queries are validated against synthetic success/failure data, and at
+least one dependency outage (e.g. Redis or Stellar RPC) is exercised in the
+fault-injection suite to confirm the dependency-specific SLO and alert fire
+with the correct owner context.
 
 ---
 
@@ -162,7 +298,8 @@ All endpoints require `Authorization: Bearer <jwt>` (admin role) **and**
 | `GET` | `/admin/recovery-actions` | List actions (filterable by operator_id, action_type, status, approval_reference; keyset pagination via `cursor`). |
 | `POST` | `/admin/recovery-actions` | Submit a new signed recovery action (returns `201`). |
 | `GET` | `/admin/recovery-actions/:id` | Fetch a single record. |
-| `POST` | `/admin/recovery-actions/:id/execute` | Execute a pending action exactly once. |
+| `POST` | `/admin/recovery-actions/:id/preview` | Read-only preview of the resolved state, proposed action, affected identifiers, and preconditions. Returns a short-lived `preview_version`. |
+| `POST` | `/admin/recovery-actions/:id/execute` | Execute a pending action exactly once. Requires a current `preview_version`. |
 | `POST` | `/admin/recovery-actions/:id/reject` | Cancel a pending action. |
 
 ### POST /admin/recovery-actions
@@ -288,3 +425,4 @@ endpoints (actor, method+path, sanitized body, IP, HTTP status).
    provides a database-level second line of defence.
 5. The claim transition (`pending → executing`) is a single conditional UPDATE.
    Concurrent or replayed executions cannot both claim the same action.
+  if (Array

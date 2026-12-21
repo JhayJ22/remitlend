@@ -260,3 +260,25 @@ export const ClockSkewQuerySchema = z
     { message: 'from must be before or equal to to', path: ['from'] },
   );
 export type ClockSkewQuery = z.infer<typeof ClockSkewQuerySchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Route-facing aliases used by adminRoutes (#863/#867)                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Full replacement payload for PUT /admin/alerts/ownership. The caller
+ * supplies the complete mapping set; the server validates uniqueness of
+ * sloKey within the payload and persists the set atomically.
+ */
+export const alertOwnershipUpdateSchema = z
+  .object({
+    mappings: z.array(CreateAlertOwnershipSchema).min(1, 'At least one mapping is required'),
+  })
+  .strict();
+export type AlertOwnershipUpdateInput = z.infer<typeof alertOwnershipUpdateSchema>;
+
+/** Alias: drill trigger body (idempotency handled by middleware + table). */
+export const alertDrillSchema = TriggerDrillSchema;
+
+/** Alias: incident evidence bundle creation body. */
+export const incidentBundleCreateSchema = CreateIncidentBundleSchema;

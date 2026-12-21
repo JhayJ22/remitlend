@@ -295,6 +295,19 @@ The component uses Tailwind CSS and supports dark mode out of the box. It follow
 5. **Require acknowledgment** - Force users to confirm they understand the transaction
 6. **Handle errors gracefully** - Keep modal open on error so users can retry
 
+## Plain-Language Signature Verification (#684)
+
+`TransactionPreviewModal` renders a **Plain-Language Signature Summary** showing:
+- **Network** (e.g., `Stellar Testnet`)
+- **Contract** (target Soroban contract ID)
+- **Action** (human-readable action and contract function)
+- **Amount** (with asset/unit, plus optional exact `amountStroops`)
+- **Fee** (estimated network fee in XLM or `feeStroops`)
+- **Recipient** (borrower or contract recipient address)
+- **Expiry** (transaction `timeBounds.maxTime` ISO timestamp / Unix epoch)
+
+When `unsignedXdr` is provided, `reconcilePreviewWithDecodedXdr` (`frontend/src/app/utils/transactionPreviewVerifier.ts`) decodes the Stellar XDR envelope via `@stellar/stellar-sdk` and verifies every field against the preview. Confirmation is blocked (`Sign Transaction` disabled) whenever decoded XDR data differs from the preview, the XDR is malformed, or the transaction has expired.
+
 ## Testing
 
 Visit `/transaction-preview-demo` (development only) to see interactive examples of all transaction types.

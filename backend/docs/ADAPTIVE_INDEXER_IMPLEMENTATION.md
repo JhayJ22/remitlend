@@ -348,3 +348,95 @@ ORDER BY consumer;
 1. Increase `INDEXER_BACKOFF_MAX_MS` to back off longer
 2. Reduce `INDEXER_INTERVAL_CATCH_UP_MS` to space out requests
 3. Reduce `INDEXER_BATCH_SIZE_CATCH_UP`
+
+## Versioned Ledger-Event SDK for Downstream Indexers
+
+Downstream indexers consume ledger events through a versioned SDK rather than
+reading raw contract events directly. The SDK is the single source of truth for
+event decoding, schema-version negotiation, unknown-field handling, and cursor
+semantics.
+
+### Supported Event States
+
+Each decoded ledger event carries an explicit `state`:
+
+| State | Meaning | Consumer action |
+|-------|---------|-----------------|
+| `pending` | Observed on-chain, not yet finalized | Buffer; do not apply financial effects |
+| `finalized` | Confirmed at or below the finalized ledger | Safe to apply |
+| `reorged` | Previously finalized, invalidated by a reorg | Roll back any applied effect for this event id |
+
+Invalid or stale transitions (e.g. `reorged` → `finalized` for the same event
+id, or applying a `pending` event) are rejected by the SDK with a typed
+`LedgerEventError` and produce **no partial financial side effects**.
+
+### Input Constraints
+
+- Financial amounts are decoded as exact integer units (no floating point).
+  Amounts that do not fit the declared integer width are rejected.
+- `ledger` and `eventIndex` are non-negative integers; `eventId` is the
+  deterministic `(contractId, ledger, eventIndex)` tuple.
+- Cursors are opaque, monotonic, and stable across restarts. A cursor that is
+  malformed, from a different `contractId`, or ahead of the requested ledger
+  range is rejected as stale.
+
+### Authorization / Consent
+
+- Reading events requires a scoped read credential for the target `contractId`.
+- The SDK never mutates chain state; it only decodes and validates.
+- Consumers must opt in to a schema version explicitly (see negotiation below);
+  implicit upgrades are not performed.
+
+### Schema-Version Negotiation
+
+- Every event envelope declares `schemaVersion` (semver `major.minor`).
+- The SDK advertises `SUPPORTED_SCHEMA_VERSIONS`. On connect, the consumer and
+  SDK negotiate the highest mutually supported **major** version.
+- A major-version mismatch is a hard failure (`UnsupportedSchemaVersionError`);
+  the SDK refuses to decode rather than guessing.
+- Minor-version differences are forward-compatible: unknown fields are ignored
+  deterministically (see below).
+
+### Unknown-Field Handling
+
+- Unknown fields are preserved on the raw envelope and ignored during typed
+  decoding. They never cause a decode failure within the same major version.
+- Unknown fields are **not** forwarded into financial calculations.
+- If a required field is missing, decoding fails with `MissingFieldError` and no
+  partial event is emitted.
+
+### Stable Cursor & Retry / Idempotency
+
+- `nextCursor` is derived deterministically from the last finalized event id and
+  is safe to persist and resume from after a crash.
+- Replaying from a cursor is idempotent: events already applied (matched by
+  `eventId`) are skipped, so retries never double-apply financial effects.
+- A cursor older than the retention window is rejected as stale
+  (`StaleCursorError`); consumers must resync from a snapshot.
+
+### Failure Behavior
+
+| Failure | Error type | Side effects |
+|---------|-----------|--------------|
+| Unsupported major version | `UnsupportedSchemaVersionError` | None |
+| Missing required field | `MissingFieldError` | None |
+| Invalid/stale cursor | `StaleCursorError` | None |
+| Invalid state transition | `LedgerEventError` | None |
+| RPC/dependency failure | `DependencyError` | Retry with backoff; no partial apply |
+
+### Compatibility & Migration
+
+- Adding optional fields is a **minor** bump and is backward compatible.
+- Removing/renaming fields or changing integer widths is a **major** bump and
+  requires a coordinated consumer upgrade.
+- Stored cursors remain valid across minor bumps; a major bump requires
+  consumers to resync from a snapshot before resuming.
+- Fixtures are run across every supported contract release in CI before the SDK
+  is published, ensuring decoding parity across versions.
+
+### Validation Evidence
+
+- Fixture suite: `sdk/__tests__/fixtures/` covers every supported contract
+  release for the success path plus boundary, retry/idempotency, access-control,
+  and dependency-failure cases.
+- Reproducible validation: `npm run test:sdk-fixtures` (run in CI on publish).

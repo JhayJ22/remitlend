@@ -8,6 +8,8 @@ import { useWalletToasts } from "../../hooks/useWalletToasts";
 import { trackAction } from "../../lib/observability";
 import { isValidStellarAddress } from "../../utils/stellar";
 
+import type { WalletAdapter } from "../../../types/wallet";
+
 type FreighterApi = typeof import("@stellar/freighter-api");
 
 interface ExtendedFreighterApi {
@@ -34,6 +36,19 @@ interface WalletProviderContextValue {
 
 interface WalletProviderProps {
   children: ReactNode;
+  /**
+   * Optional wallet adapter for testing. When supplied, the provider uses
+   * this adapter instead of dynamically importing @stellar/freighter-api.
+   * This is the injection seam that allows WalletTestDouble to be used in
+   * unit/integration/E2E tests without monkey-patching globals.
+   *
+   * @example
+   * ```tsx
+   * const wallet = new WalletTestDouble({ account: "borrower" });
+   * render(<WalletProvider walletAdapter={wallet}><App /></WalletProvider>);
+   * ```
+   */
+  walletAdapter?: WalletAdapter;
 }
 
 interface FreighterAddressResult {
@@ -112,7 +127,7 @@ async function loadFreighterApi(): Promise<FreighterApi> {
   return import("@stellar/freighter-api");
 }
 
-export function WalletProvider({ children }: WalletProviderProps) {
+export function WalletProvider({ children, walletAdapter }: WalletProviderProps) {
   const queryClient = useQueryClient();
   const address = useWalletStore((state) => state.address);
   const shouldAutoReconnect = useWalletStore((state) => state.shouldAutoReconnect);
@@ -127,6 +142,18 @@ export function WalletProvider({ children }: WalletProviderProps) {
   const setLoadingBalances = useWalletStore((state) => state.setLoadingBalances);
   const [isFreighterAvailable, setIsFreighterAvailable] = useState(false);
   const syncRef = useRef<Promise<void> | null>(null);
+
+  /**
+   * Returns the wallet adapter to use. When a test double is injected via
+   * the `walletAdapter` prop it is used directly; otherwise the real
+   * @stellar/freighter-api is loaded lazily.
+   */
+  async function getAdapter(): Promise<ExtendedFreighterApi> {
+    if (walletAdapter) {
+      return walletAdapter as unknown as ExtendedFreighterApi;
+    }
+    return (await loadFreighterApi()) as unknown as ExtendedFreighterApi;
+  }
 
   // Set query client for disconnect cleanup
   useEffect(() => {
@@ -163,7 +190,7 @@ export function WalletProvider({ children }: WalletProviderProps) {
     }
 
     const task = (async () => {
-      const api = (await loadFreighterApi()) as unknown as ExtendedFreighterApi;
+      const api = await getAdapter();
       const installationState = await api.isConnected();
 
       if (installationState.error || !installationState.isConnected) {
@@ -255,7 +282,7 @@ export function WalletProvider({ children }: WalletProviderProps) {
   };
 
   async function signTransaction(unsignedTxXdr: string): Promise<string> {
-    const api = (await loadFreighterApi()) as unknown as ExtendedFreighterApi;
+    const api = await getAdapter();
     const networkName = useWalletStore.getState().network?.name ?? "TESTNET";
     const networkPassphrase = NETWORK_PASSPHRASES[networkName] ?? NETWORK_PASSPHRASES.TESTNET;
 
@@ -290,7 +317,7 @@ export function WalletProvider({ children }: WalletProviderProps) {
   useEffect(() => {
     let cancelled = false;
 
-    void loadFreighterApi()
+    void getAdapter()
       .then((api) => api.isConnected())
       .then(async (result) => {
         if (!cancelled) {
@@ -318,7 +345,7 @@ export function WalletProvider({ children }: WalletProviderProps) {
     let unwatchAddress: (() => void) | undefined;
     let unwatchNetwork: (() => void) | undefined;
 
-    void loadFreighterApi().then((apiRaw) => {
+    void getAdapter().then((apiRaw) => {
       const api = apiRaw as unknown as ExtendedFreighterApi;
 
       if (typeof api.watchAddress === "function") {

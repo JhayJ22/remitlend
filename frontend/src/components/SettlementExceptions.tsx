@@ -1,6 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useUserStore } from "../app/stores/useUserStore";
+import {
+  downloadSignedAnalyticsExport,
+  type AnalyticsExportManifest,
+} from "../app/utils/analyticsExport";
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
 
 interface ExceptionBucket {
   source: string;
@@ -38,21 +45,18 @@ export function SettlementExceptions() {
   const [summary, setSummary] = useState<ExceptionSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-
-  const getAuthToken = (): string | null => {
-    if (typeof localStorage === "undefined") return null;
-    return localStorage.getItem("auth_token") ?? null;
-  };
+  const [exporting, setExporting] = useState(false);
+  const [exportedManifest, setExportedManifest] = useState<AnalyticsExportManifest | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    const authToken = useUserStore.getState().authToken;
     const to = new Date();
     const from = new Date(Date.now() - 30 * 24 * 3600 * 1000);
     fetch(
-      `/api/v1/analytics/exceptions?from=${from.toISOString()}&to=${to.toISOString()}`,
-      authToken
-        ? { headers: { Authorization: `Bearer ${authToken}` } }
-        : undefined,
+      `${API_URL}/api/v1/analytics/exceptions?from=${from.toISOString()}&to=${to.toISOString()}`,
+      authToken ? { headers: { Authorization: `Bearer ${authToken}` } } : undefined,
     )
       .then(async (r) => {
         if (!r.ok) throw new Error(`Exceptions request failed (${r.status})`);
@@ -70,7 +74,32 @@ export function SettlementExceptions() {
     return () => {
       cancelled = true;
     };
-  }, [authToken]);
+  }, []);
+
+  /**
+   * Signed, lineage-aware export (#737): subject references are pseudonymised
+   * by the backend per the manifest's redaction policy, and the client refuses
+   * to save bytes whose digest does not match the signed manifest.
+   */
+  async function exportSignedReport() {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const to = new Date();
+      const from = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+      const manifest = await downloadSignedAnalyticsExport({
+        reportType: "settlement_exceptions",
+        format: "csv",
+        filters: { from: from.toISOString(), to: to.toISOString() },
+      });
+      setExportedManifest(manifest);
+    } catch (err) {
+      setExportedManifest(null);
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExporting(false);
+    }
+  }
 
   if (loading) {
     return (
@@ -107,6 +136,33 @@ export function SettlementExceptions() {
             </a>
             .
           </p>
+        </div>
+        <div className="flex flex-col items-end gap-2">
+          <button
+            type="button"
+            onClick={exportSignedReport}
+            disabled={exporting}
+            className="rounded-lg border border-indigo-600 px-3 py-1.5 text-sm font-semibold text-indigo-700 disabled:opacity-60 dark:border-indigo-400 dark:text-indigo-300"
+          >
+            {exporting ? "Signing export…" : "Export signed report"}
+          </button>
+          <div aria-live="polite" className="text-right">
+            {exportedManifest && (
+              <p
+                role="status"
+                data-testid="exceptions-export-status"
+                className="text-xs text-emerald-700 dark:text-emerald-400"
+              >
+                Verified export saved with manifest {exportedManifest.manifestId.slice(0, 12)}…
+                (subject references pseudonymised per policy {exportedManifest.lineage.redactionPolicy.policyId}).
+              </p>
+            )}
+            {exportError && (
+              <p role="alert" className="text-xs text-red-700 dark:text-red-400">
+                {exportError}
+              </p>
+            )}
+          </div>
         </div>
       </div>
 

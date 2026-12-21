@@ -5,6 +5,11 @@ import { query } from '../db/connection.js';
 import { withTransaction } from '../db/transaction.js';
 import { AppError } from '../errors/AppError.js';
 import logger from '../utils/logger.js';
+import {
+  corridorCatalogService,
+  decimalToMinorUnits,
+  type KycTier,
+} from './corridorCatalogService.js';
 
 export interface CreateRemittancePayload {
   recipientAddress: string;
@@ -13,6 +18,9 @@ export interface CreateRemittancePayload {
   toCurrency: string;
   memo?: string;
   senderAddress: string;
+  corridorId?: string;
+  corridorVersion?: number;
+  kycTier?: KycTier;
 }
 
 export interface Remittance {
@@ -24,6 +32,8 @@ export interface Remittance {
   toCurrency: string;
   memo?: string;
   status: 'pending' | 'processing' | 'completed' | 'failed';
+  corridorId?: string | null;
+  corridorVersion?: number | null;
   transactionHash?: string;
   xdr?: string;
   createdAt: string;
@@ -92,6 +102,26 @@ export const remittanceService = {
     const normalizedFromCurrency = normalizeCurrency(payload.fromCurrency);
     const normalizedToCurrency = normalizeCurrency(payload.toCurrency);
 
+    // Validate corridor selection before opening a DB transaction or building XDR
+    // so stale or unsupported corridor selections never cause partial side effects.
+    let validatedCorridorId: string | null = null;
+    let validatedCorridorVersion: number | null = null;
+    if (payload.corridorId !== undefined) {
+      if (payload.corridorVersion === undefined) {
+        throw AppError.badRequest('corridorVersion is required when corridorId is specified');
+      }
+      const validatedCorridor = await corridorCatalogService.validateSelection({
+        corridorId: payload.corridorId,
+        corridorVersion: payload.corridorVersion,
+        fromCurrency: normalizedFromCurrency,
+        toCurrency: normalizedToCurrency,
+        amountMinor: decimalToMinorUnits(payload.amount),
+        kycTier: payload.kycTier,
+      });
+      validatedCorridorId = validatedCorridor.corridorId;
+      validatedCorridorVersion = validatedCorridor.version;
+    }
+
     try {
       const networkPassphrase = getStellarNetworkPassphrase();
       const server = createSorobanRpcServer();
@@ -122,8 +152,8 @@ export const remittanceService = {
       return await withTransaction(async (client) => {
         const result = await client.query(
           `INSERT INTO remittances
-           (id, sender_id, recipient_address, amount, from_currency, to_currency, memo, status, xdr, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           (id, sender_id, recipient_address, amount, from_currency, to_currency, memo, status, xdr, corridor_id, corridor_version, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
            RETURNING *`,
           [
             id,
@@ -135,6 +165,8 @@ export const remittanceService = {
             payload.memo || null,
             'pending',
             xdr,
+            validatedCorridorId,
+            validatedCorridorVersion,
             now,
             now,
           ],
@@ -155,6 +187,8 @@ export const remittanceService = {
           toCurrency: record.to_currency,
           memo: record.memo,
           status: record.status,
+          corridorId: record.corridor_id ?? null,
+          corridorVersion: record.corridor_version ?? null,
           transactionHash: record.transaction_hash,
           xdr: record.xdr,
           createdAt: record.created_at.toISOString(),

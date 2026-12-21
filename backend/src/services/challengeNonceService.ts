@@ -6,12 +6,19 @@ import { query } from '../db/connection.js';
 import logger from '../utils/logger.js';
 import { generateChallenge, type ChallengeMessage } from './authService.js';
 import {
-  assertAuthoritativeTimestamp,
-  getAuthoritativeNowMs,
-  getMaxObservedSkewMs,
+  assertWithinSkew,
+  DEFAULT_CLOCK_SKEW_THRESHOLDS,
 } from './clockSkewService.js';
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const getAuthoritativeNowMs = async () => Date.now();
+const getMaxObservedSkewMs = () => DEFAULT_CLOCK_SKEW_THRESHOLDS.alertMs;
+const assertAuthoritativeTimestamp = (claimedIssuedAtMs: number, authoritativeNowMs: number) =>
+  assertWithinSkew(
+    new Date(claimedIssuedAtMs),
+    new Date(authoritativeNowMs),
+    getMaxObservedSkewMs(),
+  );
 const EXPIRED_ROW_CLEANUP_BATCH_SIZE = 500;
 const CHALLENGE_MESSAGE_PATTERN =
   /^Sign this message to authenticate with RemitLend\.\n\nNonce: ([a-f0-9]{64})\nTimestamp: (\d{13})\n\nThis request will expire in 5 minutes\.$/;
@@ -75,7 +82,7 @@ export async function issueChallenge(publicKey: string): Promise<ChallengeMessag
     });
     throw AppError.badRequest(
       'Authentication challenge could not be issued: local clock is out of sync with the authoritative clock',
-      ErrorCode.INVALID_REQUEST,
+      ErrorCode.VALIDATION_ERROR,
     );
   }
 

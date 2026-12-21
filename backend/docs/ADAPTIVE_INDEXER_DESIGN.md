@@ -309,3 +309,82 @@ INDEXER_ADAPTIVE_SCHEDULING=true
 - **Gap detected**: 200-ledger gap between last committed ledger and chain tip
 - **Recovery**: Scheduler enters Catch-Up mode, processes in 500-ledger batches
 - **Per-consumer**: Each consumer resumes from its own `last_committed_ledger`; a consumer that failed mid-batch replays from its last committed ledger without affecting others
+- **Gap detected**: 200-ledger gap
+- **Mode**: Catch-Up (3s interval, 500 batch)
+- **RPC slow**: Poll takes 10s, backoff applied
+- **Recovery**: Gap closes, mode transitions to Caught-Up
+
+## Versioned Ledger-Event SDK for Downstream Indexers
+
+Downstream indexers consume ledger events through a published, versioned SDK. The SDK is the single contract between the backend event producer and external consumers; it must be deterministic, auditable, and safe to retry.
+
+### Supported Event States
+
+Every decoded ledger event carries an explicit `state`:
+
+| State | Meaning | Consumer action |
+|-------|---------|-----------------|
+| `pending` | Observed on-chain, not yet finalized | Buffer only; do not apply financial effects |
+| `finalized` | Confirmed at required ledger depth | Safe to apply; idempotent by `eventId` |
+| `reorged` | Previously observed event invalidated by a reorg | Roll back any applied effect for `eventId` |
+| `failed` | Event could not be decoded or validated | Reject; surface error; no partial side effects |
+
+Invalid or stale actions (e.g., applying a `pending` event, or re-applying a `reorged` event) MUST be rejected by the SDK without partial financial side effects.
+
+### Input Constraints
+
+- `eventId`: non-empty, stable, globally unique string; used as the idempotency key.
+- `ledger`: non-negative integer; strictly monotonic per cursor.
+- `schemaVersion`: semver string (`MAJOR.MINOR.PATCH`); unknown majors are rejected.
+- `amount`: exact integer in the asset's smallest unit (no floats, no rounding).
+- `contract`: valid contract identifier matching the configured allow-list.
+
+### Schema-Version Negotiation
+
+1. Consumer declares `supportedSchemaVersions` (e.g., `["1.x"]`) at client construction.
+2. SDK negotiates against the event's `schemaVersion`:
+   - **Same major, lower/equal minor**: decode normally.
+   - **Same major, higher minor**: decode known fields; unknown fields handled per rules below.
+   - **Unknown major**: reject with `UnsupportedSchemaVersionError`; no partial decode.
+3. Negotiation is deterministic and side-effect free; it never mutates persisted cursor state on failure.
+
+### Unknown-Field Handling
+
+- Unknown fields are preserved verbatim in `raw` and ignored for typed decoding.
+- Unknown fields MUST NOT cause decode failure within a supported major version.
+- Unknown fields are never interpreted as financial data; amounts come only from typed, validated fields.
+- A strict mode (`rejectUnknownFields: true`) is available for consumers that require exact schema match.
+
+### Stable Cursor Semantics
+
+- A cursor is an opaque, stable token encoding `(ledger, eventId)` position.
+- Cursors are monotonic: advancing never moves backward for the same consumer.
+- Replaying from a cursor is idempotent: events already applied (by `eventId`) are skipped.
+- Stale cursors (older than the retention window) are rejected with `StaleCursorError`; consumers must resync from a snapshot rather than silently skipping events.
+- Cursor persistence is the consumer's responsibility; the SDK never advances a cursor until the event is durably applied.
+
+### Retry & Idempotency
+
+- All SDK reads are safe to retry; retries use the same cursor and `eventId` set.
+- Applying an event is idempotent by `eventId`; duplicate delivery produces no additional financial effect.
+- Transient transport failures retry with bounded exponential backoff; permanent decode/validation failures do not retry.
+- On any failure, no partial financial side effects are committed.
+
+### Authorization & Consent
+
+- Reading ledger events requires a scoped API credential (`indexer:read`).
+- The SDK never stores or logs credentials; tokens are supplied by the host application.
+- Consumers must acknowledge the schema version they negotiate; mismatches are surfaced explicitly.
+
+### Compatibility & Migration
+
+- **Minor versions** are additive: new optional fields only; existing consumers continue to decode.
+- **Major versions** may change semantics; consumers must opt in via `supportedSchemaVersions`.
+- Deprecations are announced at least one minor version ahead and documented in the SDK changelog.
+- Stored cursors remain valid across minor upgrades; major upgrades require a documented resync path.
+
+### Validation & Fixtures
+
+- Fixtures are maintained for every supported contract release and run in CI before publishing.
+- Coverage includes: successful decode, unknown-field tolerance, unknown-major rejection, stale-cursor rejection, duplicate-delivery idempotency, reorg rollback, and dependency-failure (RPC/transport) behavior.
+- Publishing is gated on all fixtures passing across every supported contract release.

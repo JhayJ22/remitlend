@@ -1,5 +1,6 @@
 import logger from '../utils/logger.js';
-import { pool } from '../config/database.js';
+import { query } from '../db/connection.js';
+import { query as dbQuery } from '../db/connection.js';
 import { notificationService } from './notificationService.js';
 import { jobMetricsService } from './jobMetricsService.js';
 import { auditLogService } from './auditLogService.js';
@@ -67,7 +68,8 @@ export async function loadAlertOwnership(sloKey: string): Promise<AlertOwnership
     return ownershipCache.get(sloKey) as AlertOwnership;
   }
 
-  const result = await pool.query(
+  const result = await query(
+  const result = await dbQuery(
     `SELECT slo_key, slo_definition, owner, severity, runbook_url, escalation_route
        FROM alert_ownership
       WHERE slo_key = $1`,
@@ -269,7 +271,8 @@ export async function runDrill(
     idempotentReplay: false,
   };
 
-  await pool.query(
+  await query(
+  await dbQuery(
     `INSERT INTO slo_drill_runs
        (drill_id, slo_key, idempotency_key, status, notification_delivered,
         acknowledgement_latency_ms, recovery_latency_ms, started_at, completed_at)
@@ -450,13 +453,18 @@ async function sendFailoverRecoveryAlert(event: FailoverEvent): Promise<void> {
 /** Test helper: clears the in-memory event log. */
 export function resetFailoverEvents(): void {
   failoverEvents.length = 0;
+}
+
 /** Emit a CRITICAL alert (logged, and POSTed to FAILOVER_ALERT_WEBHOOK when configured). */
 export async function emitCriticalAlert(alert: {
   title: string;
   description: string;
   details?: Record<string, unknown>;
 }): Promise<void> {
-  logger.error(`CRITICAL ALERT: ${alert.title}`, { description: alert.description, ...alert.details });
+  logger.error(`CRITICAL ALERT: ${alert.title}`, {
+    description: alert.description,
+    ...alert.details,
+  });
   const webhookUrl = process.env.FAILOVER_ALERT_WEBHOOK;
   if (!webhookUrl) return;
   try {
@@ -470,5 +478,43 @@ export async function emitCriticalAlert(alert: {
     }
   } catch (error) {
     logger.error('Failed to send critical alert', { error });
+  }
+}
+}
+
+/**
+ * Emit a critical operational alert (#860 reconciliation callers).
+ *
+ * Fire-and-forget: log the structured alert marker and, when configured,
+ * POST the alert payload to the ops webhook. Never throws — alerting must not
+ * take down the code path that detected the condition.
+ */
+export async function emitCriticalAlert(alert: {
+  sloKey: string;
+  alertId: string;
+  details: Record<string, unknown>;
+}): Promise<void> {
+  logger.error('CRITICAL_OPERATIONAL_ALERT', {
+    alert: 'critical_operational_alert',
+    sloKey: alert.sloKey,
+    alertId: alert.alertId,
+    ...alert.details,
+  });
+  const webhookUrl = process.env.ADMIN_WEBHOOK_URL;
+  if (!webhookUrl) return;
+  try {
+    await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        severity: 'critical',
+        sloKey: alert.sloKey,
+        alertId: alert.alertId,
+        details: alert.details,
+        emittedAt: new Date().toISOString(),
+      }),
+    });
+  } catch (error) {
+    logger.error('Critical alert webhook dispatch failed', { alertId: alert.alertId, error });
   }
 }

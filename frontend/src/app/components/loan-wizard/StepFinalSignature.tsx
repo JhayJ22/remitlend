@@ -320,6 +320,10 @@ export function StepFinalSignature({
         estimatedGasFee: "0.00001",
         network: "Stellar Testnet",
         contractAddress: managerContractId,
+        action: "Request Loan",
+        recipient: borrowerAddress,
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        unsignedXdr: unsignedXdr || undefined,
       },
       async () => {
         let toastId: string | number | null = null;

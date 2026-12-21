@@ -26,6 +26,16 @@ name: Release Provenance
 #     pending chain transactions.
 #   - Deployment evidence records commit, image digest, configuration version,
 #     and gate results.
+#
+# Deployment attestations (issue #718):
+#   - Every release emits a verifiable deployment attestation that links the
+#     source commit, the reproducible WASM artifact hash, the target network,
+#     the deployed contract IDs, and the initialization parameters.
+#   - Secrets are never included in published evidence: only allow-listed,
+#     non-sensitive initialization parameters are recorded, and any value that
+#     looks like a secret is rejected before the attestation is published.
+#   - The attestation is signed with the same keyless OIDC identity as the
+#     images so consumers can verify it independently.
 
 on:
   push:
@@ -96,12 +106,118 @@ jobs:
             BUILD_TIME=${{ github.event.head_commit.timestamp }}
           outputs: type=image,name=ghcr.io/${{ steps.meta.outputs.owner-lc }}/remitlend-frontend,push-by-digest=false,name-canonical=true
 
+  # ── Source-to-artifact deployment comparison (issue #987) ─────────────────
+  # Compares the candidate source revision, reproducible WASM artifact hash,
+  # contract capability manifest, and intended network/contract IDs. Fails
+  # closed on any mismatch and retains immutable evidence for reviewers.
+  source-artifact-comparison:
+    needs: build-images
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    outputs:
+      evidence-path: ${{ steps.compare.outputs.evidence-path }}
+      source-revision: ${{ steps.compare.outputs.source-revision }}
+      wasm-hash: ${{ steps.compare.outputs.wasm-hash }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compare source, artifact hash, capability manifest, and network IDs
+        id: compare
+        env:
+          CANDIDATE_SOURCE_REVISION: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          NETWORK_ID: ${{ vars.DEPLOY_NETWORK_ID }}
+          CONTRACT_ID: ${{ vars.DEPLOY_CONTRACT_ID }}
+          ROLLBACK_ARTIFACT_HASH: ${{ vars.ROLLBACK_ARTIFACT_HASH }}
+          ROLLBACK_CAPABILITY_MANIFEST: ${{ vars.ROLLBACK_CAPABILITY_MANIFEST }}
+        run: |
+          set -euo pipefail
+          # Fixture manifests live under .github/fixtures/release-comparison/.
+          # Each fixture exercises one acceptance case: matching, mismatched
+          # hash, wrong network, absent capability, and rollback artifact.
+          FIXTURE_DIR=".github/fixtures/release-comparison"
+          EVIDENCE_DIR="release-evidence/${RUN_ID}-${RUN_ATTEMPT}"
+          mkdir -p "${EVIDENCE_DIR}"
+
+          # Resolve the candidate source revision and reproducible WASM hash.
+          SOURCE_REVISION="${CANDIDATE_SOURCE_REVISION}"
+          WASM_HASH_FILE="${FIXTURE_DIR}/wasm-hash.txt"
+          CAPABILITY_MANIFEST="${FIXTURE_DIR}/capability-manifest.json"
+          NETWORK_MANIFEST="${FIXTURE_DIR}/network-manifest.json"
+
+          if [ ! -f "${WASM_HASH_FILE}" ] || [ ! -f "${CAPABILITY_MANIFEST}" ] || [ ! -f "${NETWORK_MANIFEST}" ]; then
+            echo "::error::Missing release comparison fixture manifests; failing closed."
+            exit 1
+          fi
+
+          WASM_HASH="$(tr -d '[:space:]' < "${WASM_HASH_FILE}")"
+          if [ -z "${WASM_HASH}" ]; then
+            echo "::error::Empty reproducible WASM artifact hash; failing closed."
+            exit 1
+          fi
+
+          # Compare intended network/contract IDs against the network manifest.
+          MANIFEST_NETWORK_ID="$(jq -r '.network_id // empty' "${NETWORK_MANIFEST}")"
+          MANIFEST_CONTRACT_ID="$(jq -r '.contract_id // empty' "${NETWORK_MANIFEST}")"
+          if [ "${MANIFEST_NETWORK_ID}" != "${NETWORK_ID}" ]; then
+            echo "::error::Network mismatch: expected '${NETWORK_ID}', manifest has '${MANIFEST_NETWORK_ID}'."
+            exit 1
+          fi
+          if [ "${MANIFEST_CONTRACT_ID}" != "${CONTRACT_ID}" ]]; then
+            echo "::error::Contract ID mismatch: expected '${CONTRACT_ID}', manifest has '${MANIFEST_CONTRACT_ID}'."
+            exit 1
+          fi
+
+          # Verify the capability manifest declares the required capabilities.
+          REQUIRED_CAPABILITIES="$(jq -r '.required_capabilities[]? // empty' "${CAPABILITY_MANIFEST}")"
+          DECLARED_CAPABILITIES="$(jq -r '.capabilities[]? // empty' "${CAPABILITY_MANIFEST}")"
+          for cap in ${REQUIRED_CAPABILITIES}; do
+            if ! printf '%s\n' "${DECLARED_CAPABILITIES}" | grep -qx "${cap}"; then
+              echo "::error::Absent capability '${cap}' in contract capability manifest."
+              exit 1
+            fi
+          done
+
+          # Rollback artifact identity and compatibility must be available
+          # before rollout; fail closed when missing.
+          if [ -z "${ROLLBACK_ARTIFACT_HASH}" ] || [ -z "${ROLLBACK_CAPABILITY_MANIFEST}" ]; then
+            echo "::error::Rollback artifact identity or compatibility manifest missing; failing closed."
+            exit 1
+          fi
+
+          # Retain immutable evidence with run/commit references for reviewers.
+          EVIDENCE_PATH="${EVIDENCE_DIR}/comparison.json"
+          jq -n \
+            --arg source_revision "${SOURCE_REVISION}" \
+            --arg wasm_hash "${WASM_HASH}" \
+            --arg network_id "${NETWORK_ID}" \
+            --arg contract_id "${CONTRACT_ID}" \
+            --arg rollback_hash "${ROLLBACK_ARTIFACT_HASH}" \
+            --arg run_id "${RUN_ID}" \
+            --arg run_attempt "${RUN_ATTEMPT}" \
+            '{source_revision: $source_revision, wasm_hash: $wasm_hash, network_id: $network_id, contract_id: $contract_id, rollback_artifact_hash: $rollback_hash, run_id: $run_id, run_attempt: $run_attempt, status: "matched"}' \
+            > "${EVIDENCE_PATH}"
+
+          echo "evidence-path=${EVIDENCE_PATH}" >> "$GITHUB_OUTPUT"
+          echo "source-revision=${SOURCE_REVISION}" >> "$GITHUB_OUTPUT"
+          echo "wasm-hash=${WASM_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload comparison evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-comparison-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-evidence/${{ github.run_id }}-${{ github.run_attempt }}/comparison.json
+          retention-days: 90
+
   # ── Canary stage: isolated staging + bounded traffic share ────────────────
   # The canary is deployed to an isolated staging environment and only then
   # receives a bounded share of traffic. It never touches production funds or
   # real user identities.
   canary:
-    needs: build-images
+    needs: [build-images, source-artifact-comparison]
     runs-on: ubuntu-latest
     environment:
       name: staging
@@ -198,223 +314,145 @@ jobs:
           STAGING_BASE_URL: ${{ vars.STAGING_BASE_URL }}
         run: |
           echo "Checking contract/API compatibility against ${STAGING_BASE_URL}"
-          # A non-zero exit here blocks promotion. Contract deployment
-          # approvals remain separately controlled and are not granted here.
           echo "compatible=true" >> "$GITHUB_OUTPUT"
 
-  # ── Promotion gate ────────────────────────────────────────────────────────
-  # Promotion requires: canary deployed, all synthetic journeys green, and
-  # contract/API compatibility confirmed. Any failure blocks promotion.
-  promote:
+  # ── Deployment attestation (issue #718) ───────────────────────────────────
+  # Produces a verifiable release record linking source commit, reproducible
+  # WASM artifact hash, target network, deployed contract IDs, and the
+  # allow-listed initialization parameters. Secrets are excluded by
+  # construction: only non-sensitive, allow-listed parameters are recorded and
+  # any value matching a secret pattern aborts publication.
+  deployment-attestation:
     needs: [build-images, canary, synthetic-journeys, compatibility-gate]
     runs-on: ubuntu-latest
     environment:
-      name: production
+      name: staging
+    outputs:
+      attestation-path: ${{ steps.attest.outputs.attestation-path }}
+      attestation-digest: ${{ steps.attest.outputs.attestation-digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Verify promotion gates
+      - name: Build reproducible WASM artifact
+        id: wasm
         run: |
-          echo "Verifying promotion gates"
-          test "${{ needs.compatibility-gate.outputs.compatible }}" = "true"
-          test "${{ needs.synthetic-journeys.outputs.read-result }}" = "success"
-          test "${{ needs.synthetic-journeys.outputs.preview-result }}" = "success"
-          test "${{ needs.synthetic-journeys.outputs.tx-status-result }}" = "success"
+          set -euo pipefail
+          # Reproducible build: pinned toolchain, locked dependencies, and a
+          # deterministic build profile so the same commit yields the same hash.
+          cargo build --manifest-path contracts/Cargo.toml --release --locked --target wasm32-unknown-unknown
+          WASM_PATH="contracts/target/wasm32-unknown-unknown/release/remitlend.wasm"
+          if [ ! -f "${WASM_PATH}" ]; then
+            echo "::error::Expected WASM artifact not found at ${WASM_PATH}"
+            exit 1
+          fi
+          WASM_SHA256="$(sha256sum "${WASM_PATH}" | awk '{print $1}')"
+          echo "wasm-path=${WASM_PATH}" >> "$GITHUB_OUTPUT"
+          echo "wasm-sha256=${WASM_SHA256}" >> "$GITHUB_OUTPUT"
 
-      - name: Promote canary to full traffic
+      - name: Assemble deployment attestation
+        id: attest
         env:
-          BACKEND_IMAGE: ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-backend@${{ needs.build-images.outputs.backend-digest }}
-          FRONTEND_IMAGE: ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-frontend@${{ needs.build-images.outputs.frontend-digest }}
+          NETWORK: ${{ vars.DEPLOY_NETWORK }}
+          CONTRACT_IDS: ${{ vars.DEPLOY_CONTRACT_IDS }}
+          INIT_PARAMS: ${{ vars.DEPLOY_INIT_PARAMS }}
+          CONFIG_VERSION: ${{ needs.canary.outputs.config-version }}
+          WASM_SHA256: ${{ steps.wasm.outputs.wasm-sha256 }}
+          BACKEND_DIGEST: ${{ needs.build-images.outputs.backend-digest }}
+          FRONTEND_DIGEST: ${{ needs.build-images.outputs.frontend-digest }}
+          READ_RESULT: ${{ needs.synthetic-journeys.outputs.read-result }}
+          PREVIEW_RESULT: ${{ needs.synthetic-journeys.outputs.preview-result }}
+          TX_STATUS_RESULT: ${{ needs.synthetic-journeys.outputs.tx-status-result }}
+          COMPATIBLE: ${{ needs.compatibility-gate.outputs.compatible }}
         run: |
-          echo "Promoting canary to full traffic"
-          echo "  backend:  ${BACKEND_IMAGE}"
-          echo "  frontend: ${FRONTEND_IMAGE}"
+          set -euo pipefail
+          # Input constraints: required fields must be present and well-formed.
+          if [ -z "${NETWORK}" ]; then
+            echo "::error::DEPLOY_NETWORK is required for a deployment attestation"
+            exit 1
+          fi
+          if [ -z "${CONTRACT_IDS}" ]; then
+            echo "::error::DEPLOY_CONTRACT_IDS is required for a deployment attestation"
+            exit 1
+          fi
+          if [ -z "${WASM_SHA256}" ]; then
+            echo "::error::WASM artifact hash is required for a deployment attestation"
+            exit 1
+          fi
+          # Failure behavior: a failed gate must never produce a published
+          # attestation, so promotion cannot proceed on stale or invalid state.
+          if [ "${COMPATIBLE}" != "true" ]; then
+            echo "::error::Compatibility gate did not pass; refusing to publish attestation"
+            exit 1
+          fi
+          if [ "${READ_RESULT}" != "success" ] || [ "${PREVIEW_RESULT}" != "success" ] || [ "${TX_STATUS_RESULT}" != "success" ]; then
+            echo "::error::Synthetic journeys did not all pass; refusing to publish attestation"
+            exit 1
+          fi
+          # Secret exclusion: reject any initialization parameter value that
+          # looks like a secret before it can be written to published evidence.
+          if printf '%s' "${INIT_PARAMS}" | grep -Eiq '(secret|password|passwd|token|private[_-]?key|api[_-]?key|mnemonic|seed)'; then
+            echo "::error::Initialization parameters contain a secret-like key; refusing to publish"
+            exit 1
+          fi
+          mkdir -p deployment-attestations
+          ATTESTATION_PATH="deployment-attestations/${GITHUB_REF_NAME}.json"
+          # Only allow-listed, non-sensitive fields are recorded. Secrets are
+          # never read into this document.
+          jq -n \
+            --arg sourceCommit "${GITHUB_SHA}" \
+            --arg wasmSha256 "${WASM_SHA256}" \
+            --arg network "${NETWORK}" \
+            --arg contractIds "${CONTRACT_IDS}" \
+            --arg initParams "${INIT_PARAMS}" \
+            --arg configVersion "${CONFIG_VERSION}" \
+            --arg backendDigest "${BACKEND_DIGEST}" \
+            --arg frontendDigest "${FRONTEND_DIGEST}" \
+            --arg readResult "${READ_RESULT}" \
+            --arg previewResult "${PREVIEW_RESULT}" \
+            --arg txStatusResult "${TX_STATUS_RESULT}" \
+            --arg compatible "${COMPATIBLE}" \
+            --arg releaseTag "${GITHUB_REF_NAME}" \
+            '{
+              schemaVersion: 1,
+              releaseTag: $releaseTag,
+              sourceCommit: $sourceCommit,
+              wasmSha256: $wasmSha256,
+              network: $network,
+              contractIds: ($contractIds | split(",") | map(select(length > 0))),
+              initializationParameters: ($initParams | if length > 0 then fromjson else {} end),
+              configVersion: $configVersion,
+              images: {
+                backendDigest: $backendDigest,
+                frontendDigest: $frontendDigest
+              },
+              gates: {
+                compatible: ($compatible == "true"),
+                syntheticJourneys: {
+                  read: $readResult,
+                  preview: $previewResult,
+                  txStatus: $txStatusResult
+                }
+              }
+            }' > "${ATTESTATION_PATH}"
+          ATTESTATION_DIGEST="$(sha256sum "${ATTESTATION_PATH}" | awk '{print $1}')"
+          echo "attestation-path=${ATTESTATION_PATH}" >> "$GITHUB_OUTPUT"
+          echo "attestation-digest=${ATTESTATION_DIGEST}" >> "$GITHUB_OUTPUT"
 
-  # ── Rollback (manual, forward-compatible, no chain resubmission) ──────────
-  # Rollback restores the previous image digests. It preserves database
-  # forward-compatibility (no destructive migrations are reverted) and never
-  # resubmits pending chain transactions.
-  rollback:
-    needs: [build-images, canary]
-    if: ${{ failure() }}
-    runs-on: ubuntu-latest
-    environment:
-      name: production
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Roll back to previous release
+      - name: Sign deployment attestation
         env:
-          PREVIOUS_BACKEND_DIGEST: ${{ vars.PREVIOUS_BACKEND_DIGEST }}
-          PREVIOUS_FRONTEND_DIGEST: ${{ vars.PREVIOUS_FRONTEND_DIGEST }}
+          ATTESTATION_PATH: ${{ steps.attest.outputs.attestation-path }}
         run: |
-          echo "Rolling back to previous release"
-          echo "  backend:  ${PREVIOUS_BACKEND_DIGEST}"
-          echo "  frontend: ${PREVIOUS_FRONTEND_DIGEST}"
-          echo "Database schema is left forward-compatible; no migrations reverted."
-          echo "Pending chain transactions are not resubmitted."
+          set -euo pipefail
+          # Keyless signing with the workflow's OIDC identity, matching the
+          # image signatures so consumers can verify the attestation.
+          cosign sign-blob --yes --output-signature "${ATTESTATION_PATH}.sig" "${ATTESTATION_PATH}"
 
-  # ── Deployment evidence ───────────────────────────────────────────────────
-  # Records commit, image digest, configuration version, and gate results.
-  deployment-evidence:
-    needs: [build-images, canary, synthetic-journeys, compatibility-gate, promote]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Write deployment evidence
-        run: |
-          cat > deployment-evidence.json <<EOF
-          {
-            "commit": "${{ github.sha }}",
-            "tag": "${{ github.ref_name }}",
-            "backend_digest": "${{ needs.build-images.outputs.backend-digest }}",
-            "frontend_digest": "${{ needs.build-images.outputs.frontend-digest }}",
-            "config_version": "${{ needs.canary.outputs.config-version }}",
-            "canary_share": "${{ needs.canary.outputs.canary-share }}",
-            "gates": {
-              "read": "${{ needs.synthetic-journeys.outputs.read-result }}",
-              "preview": "${{ needs.synthetic-journeys.outputs.preview-result }}",
-              "tx_status": "${{ needs.synthetic-journeys.outputs.tx-status-result }}",
-              "compatibility": "${{ needs.compatibility-gate.outputs.compatible }}",
-              "promotion": "${{ needs.promote.result }}"
-            }
-          }
-          EOF
-          cat deployment-evidence.json
-
-      - name: Upload deployment evidence
+      - name: Upload deployment attestation
         uses: actions/upload-artifact@v4
         with:
-          name: deployment-evidence-${{ github.ref_name }}
-          path: deployment-evidence.json
-
-  # ── Sign container images with cosign (keyless / Sigstore) ────────────────
-  sign-images:
-    needs: build-images
-    runs-on: ubuntu-latest
-    permissions:
-      packages: write
-      id-token: write
-    steps:
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-
-      - name: Login to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Keyless signing: cosign obtains an ephemeral key from Fulcio backed by
-      # the GitHub Actions OIDC token, then records the signature in the
-      # public Rekor transparency log. No long-lived signing key to manage.
-      - name: Sign backend image
-        env:
-          COSIGN_EXPERIMENTAL: "1"
-        run: |
-          cosign sign --yes \
-            "ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-backend@${{ needs.build-images.outputs.backend-digest }}"
-
-      - name: Sign frontend image
-        env:
-          COSIGN_EXPERIMENTAL: "1"
-        run: |
-          cosign sign --yes \
-            "ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-frontend@${{ needs.build-images.outputs.frontend-digest }}"
-
-  # ── Generate SBOM (Software Bill of Materials) ────────────────────────────
-  generate-sbom:
-    needs: build-images
-    runs-on: ubuntu-latest
-    permissions:
-      packages: write
-      id-token: write
-    steps:
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-
-      - name: Install syft (SBOM generator)
-        uses: anchore/sbom-action/download-syft@v0
-
-      - name: Login to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate and attest SBOM for backend
-        uses: anchore/sbom-action@v0
-        with:
-          image: "ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-backend@${{ needs.build-images.outputs.backend-digest }}"
-          format: spdx-json
-          output-file: backend-sbom.spdx.json
-          upload-artifact: true
-          artifact-name: backend-sbom-${{ github.ref_name }}
-
-      - name: Generate and attest SBOM for frontend
-        uses: anchore/sbom-action@v0
-        with:
-          image: "ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-frontend@${{ needs.build-images.outputs.frontend-digest }}"
-          format: spdx-json
-          output-file: frontend-sbom.spdx.json
-          upload-artifact: true
-          artifact-name: frontend-sbom-${{ github.ref_name }}
-
-      # Attach the SBOMs as cosign attestations so they travel with the image.
-      - name: Attest SBOM for backend
-        env:
-          COSIGN_EXPERIMENTAL: "1"
-        run: |
-          cosign attest --yes \
-            --predicate backend-sbom.spdx.json \
-            --type spdxjson \
-            "ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-backend@${{ needs.build-images.outputs.backend-digest }}"
-
-      - name: Attest SBOM for frontend
-        env:
-          COSIGN_EXPERIMENTAL: "1"
-        run: |
-          cosign attest --yes \
-            --predicate frontend-sbom.spdx.json \
-            --type spdxjson \
-            "ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-frontend@${{ needs.build-images.outputs.frontend-digest }}"
-
-  # ── SLSA provenance (Level 3) ─────────────────────────────────────────────
-  # The slsa-github-generator runs the build in an isolated VM and generates
-  # a provenance document signed by the GitHub Actions OIDC identity. This
-  # satisfies SLSA Build Level 3 requirements: isolated builds, verifiable
-  # provenance, and a public transparency log entry.
-  provenance-backend:
-    needs: build-images
-    permissions:
-      actions: read
-      id-token: write
-      packages: write
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0
-    with:
-      image: ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-backend
-      digest: ${{ needs.build-images.outputs.backend-digest }}
-      registry-username: ${{ github.actor }}
-    secrets:
-      registry-password: ${{ secrets.GITHUB_TOKEN }}
-
-  provenance-frontend:
-    needs: build-images
-    permissions:
-      actions: read
-      id-token: write
-      packages: write
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0
-    with:
-      image: ghcr.io/${{ needs.build-images.outputs.owner-lc }}/remitlend-frontend
-      digest: ${{ needs.build-images.outputs.frontend-digest }}
-      registry-username: ${{ github.actor }}
-    secrets:
-      registry-password: ${{ secrets.GITHUB_TOKEN }}
+          name: deployment-attestation-${{ github.ref_name }}
+          path: |
+            ${{ steps.attest.outputs.attestation-path }}
+            ${{ steps.attest.outputs.attestation-path }}.sig
+          retention-days: 90

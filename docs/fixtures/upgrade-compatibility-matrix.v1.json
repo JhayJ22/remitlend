@@ -1,0 +1,42 @@
+{
+  "matrix_version": "1.0.0",
+  "upgrade_order": [
+    "multisig_governance",
+    "remittance_nft",
+    "lending_pool",
+    "loan_manager"
+  ],
+  "combinations": [
+    {
+      "loan_manager": "v1",
+      "lending_pool": "v2",
+      "remittance_nft": "v2",
+      "multisig_governance": "v1",
+      "supported": true,
+      "rollback_safe": true,
+      "notes": "Supported rolling window while lending_pool and remittance_nft lead loan_manager."
+    },
+    {
+      "loan_manager": "v2",
+      "lending_pool": "v2",
+      "remittance_nft": "v2",
+      "multisig_governance": "v1",
+      "supported": true,
+      "rollback_safe": false,
+      "notes": "Target steady state after loan_manager::migrate(); requires forward-fix instead of v1 WASM downgrade."
+    },
+    {
+      "loan_manager": "v2",
+      "lending_pool": "v1",
+      "remittance_nft": "v1",
+      "multisig_governance": "v1",
+      "supported": false,
+      "rollback_safe": false,
+      "notes": "Rejected: lending_pool and remittance_nft must be upgraded before loan_manager."
+    }
+  ],
+  "event_decoding": {
+    "schema_major": 1,
+    "backward_compatible_minor_readers": true
+  }
+}

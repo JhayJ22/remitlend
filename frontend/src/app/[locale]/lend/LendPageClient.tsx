@@ -33,6 +33,8 @@ import { selectWalletAddress, useWalletStore } from "../../stores/useWalletStore
 import { useSSE } from "../../hooks/useSSE";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { GlossaryTerm } from "../../components/glossary/GlossaryTerm";
+import { LiquidityForecastPanel } from "../../components/lender/LiquidityForecastPanel";
+import { YieldAttributionPanel } from "../../components/lender/YieldAttributionPanel";
 import {
   buildAmountHelperText,
   getPrecisionError,
@@ -50,6 +52,36 @@ function formatCurrency(value: number) {
 
 function formatPercent(value: number) {
   return `${(value * 100).toFixed(2)}%`;
+}
+
+/**
+ * Accessible visual utilization bar for the lender dashboard (#740).
+ * Shows pool utilization as a filled progress bar with an aria-label.
+ */
+function UtilizationBar({ utilizationRate }: { utilizationRate: number }) {
+  const pct = Math.min(100, Math.round(utilizationRate * 100));
+  const isHighUtilization = utilizationRate >= 0.9;
+  return (
+    <div className="mt-2">
+      <div
+        role="progressbar"
+        aria-valuenow={pct}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-label={`Pool utilization: ${pct}%`}
+        className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800"
+      >
+        <div
+          className={`h-full rounded-full transition-all ${
+            isHighUtilization
+              ? "bg-red-500 dark:bg-red-400"
+              : "bg-indigo-500 dark:bg-indigo-400"
+          }`}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
+  );
 }
 
 export function LendPageClient() {
@@ -273,7 +305,7 @@ export function LendPageClient() {
                 <div className="rounded-2xl bg-indigo-50 p-3 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-300">
                   <item.icon className="h-5 w-5" />
                 </div>
-                <div>
+                <div className="min-w-0 flex-1">
                   <p className="flex items-center gap-1 text-sm text-zinc-500 dark:text-zinc-400">
                     {"glossaryKey" in item && item.glossaryKey ? (
                       <GlossaryTerm termKey={item.glossaryKey} variant="icon">
@@ -289,6 +321,9 @@ export function LendPageClient() {
                     <p className="text-xl font-semibold text-zinc-900 dark:text-zinc-50">
                       {item.value}
                     </p>
+                  )}
+                  {item.label === "Utilization Rate" && !isLoading && (
+                    <UtilizationBar utilizationRate={poolStats?.utilizationRate ?? 0} />
                   )}
                 </div>
               </div>
@@ -550,6 +585,14 @@ export function LendPageClient() {
             <YieldEarningsChart data={chartData} />
           )}
         </section>
+      </ErrorBoundary>
+
+      <ErrorBoundary scope="liquidity forecast" variant="section">
+        <LiquidityForecastPanel depositorAddress={address ?? undefined} />
+      </ErrorBoundary>
+
+      <ErrorBoundary scope="yield attribution" variant="section">
+        <YieldAttributionPanel depositorAddress={address ?? undefined} />
       </ErrorBoundary>
     </main>
   );

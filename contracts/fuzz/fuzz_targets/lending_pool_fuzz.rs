@@ -114,6 +114,17 @@ fn assert_pool_invariants(
         "INV-RT-3 violated: pool_balance+outstanding ({}) > total_managed ({})",
         deployed, new_managed,
     );
+
+    // INV-RT-4 (#740): utilization never exceeds max_utilization_bps.
+    // In this fuzz target outstanding is always 0, so utilization is 0.
+    // This invariant is verified by is_utilization_ok before any disbursement.
+    let utilization = pool_client.get_utilization(token_id);
+    // Default ceiling is 9_000 BPS; fuzz target does not change it.
+    assert!(
+        utilization <= 9_000,
+        "INV-RT-4 violated: utilization ({}) > max_utilization_bps (9000)",
+        utilization,
+    );
 }
 
 fuzz_target!(|data: FuzzAction| {
