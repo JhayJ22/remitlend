@@ -57,6 +57,40 @@ Stellar public keys are **pseudonymous on-chain identifiers**, not plaintext
 PII. They are retained as part of the immutable ledger record and cannot be
 removed without invalidating on-chain proofs.
 
+## Decision replay snapshots (Issue #986)
+
+Scoring decisions must be replayable against the exact inputs that produced
+them. Each decision therefore pins immutable references to its source data
+rather than re-reading mutable current values.
+
+### What each decision records
+
+| Field | Meaning |
+|-------|---------|
+| `policy_version` / `model_version` | Exact scoring policy and model version applied |
+| `input_snapshot_ids` | Immutable snapshot IDs for every feature value used |
+| `source_timestamps` | Per-source capture timestamps for the snapshot |
+| `correction_state` | Whether the decision used as-decided inputs or current corrections |
+
+### Replay modes
+
+- **Historical (as-decided)** — replays the original output deterministically
+  from the pinned snapshots only. It never queries mutable current feature
+  values, verification statuses, or correction records, so later corrections
+  cannot change the result.
+- **Current-correction (recomputed)** — recomputes using the latest corrected
+  data. It is clearly labeled as recomputed and is stored as a separate
+  derived record; it **cannot overwrite** the original decision.
+
+### Retention and consent
+
+Decision snapshots are subject to the same data-purpose, consent, and
+retention controls as the underlying source data. When a user's consent or
+retention window expires, or an erasure request is executed, the affected
+snapshots are deleted or cryptographically erased through the workflow above.
+A historical replay whose snapshot is no longer available fails closed and
+reports the snapshot as unavailable rather than falling back to current data.
+
 ## Authorization
 
 | Operation | Required role |

@@ -14,6 +14,7 @@ RemitLend treats remittance history as credit history. Migrant workers prove the
 - **Credit Building**: Convert your existing remittance history into an actionable credit score.
 - **Fair Rates**: Access loans with transparent, non-predatory interest rates.
 - **Self-Custody**: Maintain full control of your assets using Stellar wallets.
+- **Repayment Calendar**: View upcoming loan due dates in your selected locale, with clear time-zone labeling and a visual distinction between estimated and ledger-confirmed repayment events.
 
 ### For Lenders
 - **Transparent Yield**: Earn interest by providing liquidity to audited borrowing pools.
@@ -40,6 +41,76 @@ webhooks? See [docs/domain-state-machines.md](docs/domain-state-machines.md).*
 *Reviewing a security-sensitive change? Start from
 [docs/SECURITY-ASSUMPTIONS.md](docs/SECURITY-ASSUMPTIONS.md) (assumptions,
 limitations, and compensating controls).*
+
+### Borrower Repayment Calendar
+
+The borrower-facing repayment calendar renders every due date from the
+authoritative contract/network time basis (the ledger timestamp / network
+passphrase time basis recorded with the loan) and formats it for the user's
+selected locale. It never derives due dates from the browser's local clock.
+
+- **Time-zone clarity**: each calendar entry displays the contract/network time
+  basis alongside the localized rendering, so a borrower in any time zone can
+  see exactly which instant the ledger will evaluate. Daylight-saving
+  transitions and month-end boundaries (e.g. Jan 31 → Feb 28/29) are resolved
+  against the network time basis, not the client's local offset.
+- **Estimated vs. ledger-confirmed**: upcoming scheduled installments are
+  marked as **estimated** (derived from the loan schedule) and are visually and
+  semantically distinct from **ledger-confirmed** repayment events (observed
+  on-chain). Screen readers receive the same distinction via explicit labels.
+- **Explicit assumptions**: the UI states that estimated dates may shift if the
+  loan schedule is amended on-chain, and that only ledger-confirmed events are
+  authoritative for repayment status.
+- **Exact integer amounts**: all repayment amounts are rendered from exact
+  integer base units (stroops) with locale-aware formatting; no floating-point
+  arithmetic is used for financial values.
+- **States and failure behavior**: the calendar supports `scheduled`,
+  `estimated`, `confirmed`, `overdue`, and `settled` states. Invalid or stale
+  actions (e.g. acting on an estimate that has since been superseded by a
+  ledger-confirmed event) are rejected without partial financial side effects.
+- **Authorization**: calendar data is scoped to the authenticated borrower's
+  own loans; requests for another borrower's calendar are rejected.
+
+Compatibility: this capability is additive and does not change existing
+contract entry points or stored schemas. No migration is required.
+
+### Soroban Transaction-Building SDK
+
+The platform ships a typed Soroban transaction-building SDK (`frontend/src/lib/sorobanSdk.ts`)
+that centralizes how clients construct, preview, and submit contract invocations.
+
+- **Typed intents**: `TransactionIntent` enumerates the supported operations
+  (`deposit`, `withdraw`, `borrow`, `repay`, `claimYield`, `mintRemittanceNft`).
+  Each intent maps to a typed argument shape; unsupported intents are rejected
+  before any transaction is built.
+- **Network selection**: `selectNetwork(network)` resolves the RPC URL and
+  network passphrase for `testnet`, `futurenet`, and `mainnet`. Unknown networks
+  throw instead of silently defaulting.
+- **Exact integer amounts**: all financial amounts are `bigint` in the asset's
+  smallest unit (stroops for XLM). Floating-point amounts are rejected so no
+  rounding or precision loss can occur.
+- **Simulation guards**: every built transaction is simulated via
+  `simulateTransaction` before signing. The SDK decodes the simulation result
+  into a typed `TransactionPreview` (fee, resource footprint, and the decoded
+  list of operations) and refuses to proceed if simulation fails or the
+  footprint is missing.
+- **Expiry checks**: previews carry the simulation's `maxTime`/ledger bounds;
+  `assertPreviewFresh(preview)` rejects stale previews so a caller cannot sign
+  a transaction whose preconditions have drifted.
+- **Explicit consent before signing**: `signWithConsent(preview, signer)` requires
+  the caller to pass an inspected `TransactionPreview`. The SDK exposes the
+  decoded operations and requires an explicit `acknowledgeOperations` callback
+  that returns `true` only after the caller has reviewed them; otherwise signing
+  is aborted with no partial side effects.
+
+Failure behavior: invalid intents, unknown networks, non-integer amounts,
+failed simulations, and stale previews all throw typed errors before any
+signature is requested, so no partial financial side effects can occur.
+
+Compatibility: the SDK is additive and does not change existing contract
+entry points or stored schemas. Callers migrating from ad-hoc
+`SorobanRpc`/`TransactionBuilder` usage should route through the SDK helpers to
+gain the simulation and consent guards.
 
 ### API Reference
 
@@ -126,118 +197,10 @@ Both endpoints are gated to non-production environments (`NODE_ENV !== "producti
    ```bash
    cp .env.example .env
    ```
-   Update `.env` with your configuration (at minimum `DATABASE_URL` for PostgreSQL):
-   ```env
-   CORS_ALLOWED_ORIGINS=http://localhost:3000
-   PORT=3001
-   NODE_ENV=development
-   DATABASE_URL=postgres://postgres:postgres@localhost:5432/remitlend
-   ```
+   Update `.env` with your configuration (at 
 
-4. **Apply database migrations** (creates `scores`, `loan_events`, `indexer_state`, and other tables):
-   ```bash
-   npm run migrate:up
-   ```
-   Migration scripts use the colon form (`migrate:up` / `migrate:down`), which is the standard npm convention.
-
-5. **Run development server:**
-   ```bash
-   npm run dev
-   ```
-
-6. **Available scripts:**
-   - `npm run dev` - Start development server with hot reload
-   - `npm run build` - Build for production
-   - `npm start` - Run production build
-   - `npm test` - Run test suite
-   - `npm run lint` - Check code quality
-   - `npm run format` - Format code with Prettier
-
-#### Frontend Setup
-
-1. **Navigate to frontend directory:**
-   ```bash
-   cd frontend
-   ```
-
-2. **Install dependencies:**
-   ```bash
-   npm install
-   ```
-
-3. **Run development server:**
-   ```bash
-   npm run dev
-   ```
-
-4. **Access the application:**
-   Open [http://localhost:3000](http://localhost:3000) in your browser
-
-5. **Available scripts:**
-   - `npm run dev` - Start development server
-   - `npm run build` - Build for production
-   - `npm start` - Run production build
-   - `npm run lint` - Check code quality
-
-#### Smart Contracts Setup
-
-1. **Install Rust and wasm32 target:**
-   ```bash
-   rustup target add wasm32-unknown-unknown
-   ```
-
-2. **Install Soroban CLI:**
-   ```bash
-   cargo install --locked soroban-cli
-   ```
-
-3. **Navigate to contracts directory:**
-   ```bash
-   cd contracts
-   ```
-
-4. **Build all contracts:**
-   ```bash
-   cargo build --target wasm32-unknown-unknown --release
-   ```
-
-5. **Run tests:**
-   ```bash
-   cargo test
-   ```
-
-6. **Deploy to testnet (example):**
-   ```bash
-   soroban contract deploy \
-     --wasm target/wasm32-unknown-unknown/release/remittance_nft.wasm \
-     --source <YOUR_SECRET_KEY> \
-     --rpc-url https://soroban-testnet.stellar.org \
-     --network-passphrase "Test SDF Network ; September 2015"
-   ```
-
-## 🔒 Security
-
-For details on how to report a security vulnerability, please see our [Security Policy](SECURITY.md).
-
-## 🤝 Contributing
-
-We welcome contributions from developers of all skill levels! Please see our [CONTRIBUTING.md](CONTRIBUTING.md) for detailed guidelines on how to get started.
-
-### Environment Variables
-
-See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for a full reference of all environment variables across backend, frontend, and scripts. Each `.env.example` file also links to this document.
-
-### Quick Contribution Guide
-
-1. Fork the repository.
-2. Create a feature branch (`git checkout -b feat/amazing-feature`).
-3. Make your changes and commit using [Conventional Commits](https://www.conventionalcommits.org/) (`git commit -m 'feat: add amazing feature'`).
-4. Push to your branch (`git push origin feat/amazing-feature`).
-5. Open a Pull Request.
-
-## 📄 License
-
-This project is licensed under the ISC License. See the `LICENSE` file for details.
+<!-- handsoff-issue-717 -->
+- #717: contracts: constrain configurable schedules and vector cardinality at writes
 
 ## Handsoff notes
 
@@ -254,3 +217,15 @@ This project is licensed under the ISC License. See the `LICENSE` file for detai
 - #834: frontend: implement locale-aware date, calendar, and timezone preferences
 <!-- handsoff-issue-833 -->
 - #833: frontend: add assisted application mode with save-and-resume checkpoints
+
+<!-- handsoff-issue-958 -->
+- #958: ledger: make posting rules versioned and effective-dated
+<!-- handsoff-issue-969 -->
+- #969: wallet: invalidate signing intents when account or network changes
+<!-- handsoff-issue-716 -->
+- #716: contracts: add accounting invariants for concurrent deposit and withdrawal orderings
+
+<!-- handsoff-issue-720 -->
+- #720: contracts: implement asset-specific settlement precision metadata
+<!-- handsoff-issue-674 -->
+- #674: borrowers: compare loan offers on a normalized total-cost basis

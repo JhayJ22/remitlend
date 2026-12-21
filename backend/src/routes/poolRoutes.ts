@@ -10,6 +10,18 @@ import {
   submitPoolTransaction,
 } from '../controllers/poolController.js';
 import {
+  getLenderMandate,
+  proposeLenderMandate,
+  approveLenderMandate,
+  validateLenderAllocation,
+} from '../controllers/lenderMandateController.js';
+import { getDepositorDiversification } from '../controllers/lenderDiversificationController.js';
+import {
+  approveMandateSchema,
+  proposeMandateSchema,
+  validateAllocationSchema,
+} from '../schemas/lenderMandateSchemas.js';
+import {
   requireLender,
   requireJwtAuth,
   requireScopes,
@@ -19,9 +31,15 @@ import { validate, validateBody } from '../middleware/validation.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
 import { addressParamSchema } from '../schemas/stellarSchemas.js';
 import {
+  getDepositorLiquidityForecastEndpoint,
+  compareDepositorLiquidityForecastEndpoint,
+  getDepositorYieldAttributionEndpoint,
+} from '../controllers/lenderForecastAndAttributionController.js';
+import {
   buildPoolTransactionSchema,
   emergencyWithdrawSchema,
   getDepositorYieldHistorySchema,
+  compareLiquidityForecastSchema,
   submitTxSchema,
 } from '../schemas/poolSchemas.js';
 
@@ -365,6 +383,37 @@ router.post(
  *       401:
  *         description: Missing or invalid Bearer token
  */
+router.get(
+  '/depositor/:address/liquidity-forecast',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  getDepositorLiquidityForecastEndpoint,
+);
+
+router.post(
+  '/depositor/:address/liquidity-forecast/compare',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  validateBody(compareLiquidityForecastSchema),
+  compareDepositorLiquidityForecastEndpoint,
+);
+
+router.get(
+  '/depositor/:address/yield-attribution',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  getDepositorYieldAttributionEndpoint,
+);
+
 router.post(
   '/submit',
   requireJwtAuth,
@@ -373,6 +422,65 @@ router.post(
   validateBody(submitTxSchema),
   idempotencyMiddleware,
   submitPoolTransaction,
+);
+
+/**
+ * Lender investment mandate endpoints (#683)
+ */
+router.get(
+  '/depositor/:address/mandate',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  getLenderMandate,
+);
+
+router.post(
+  '/depositor/:address/mandate/propose',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('write:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  validateBody(proposeMandateSchema),
+  proposeLenderMandate,
+);
+
+router.post(
+  '/depositor/:address/mandate/approve',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('write:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  validateBody(approveMandateSchema),
+  approveLenderMandate,
+);
+
+router.post(
+  '/depositor/:address/mandate/validate',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  validateBody(validateAllocationSchema),
+  validateLenderAllocation,
+);
+
+/**
+ * Portfolio diversification and concentration view (#685)
+ */
+router.get(
+  '/depositor/:address/diversification',
+  requireJwtAuth,
+  requireLender,
+  requireScopes('read:pool'),
+  requireWalletParamMatchesJwt('address'),
+  validate(addressParamSchema),
+  getDepositorDiversification,
 );
 
 export default router;

@@ -1,0 +1,225 @@
+openapi: 3.0.3
+info:
+  title: Handsoff API
+  version: 1.0.0
+  description: |
+    API for Handsoff financial resources.
+
+    ## Conditional writes (optimistic concurrency)
+
+    Selected mutable non-settlement resources (financial instructions and user
+    preferences) expose an opaque version token on read responses via the
+    `ETag` header and an `X-Resource-Version` header. Mutation routes for these
+    resources accept a matching precondition through the `If-Match` header
+    (or `X-Resource-Version`).
+
+    - **Retry behavior**: When a mutation fails with `409 Conflict` and the
+      response body contains `code: "STALE_VERSION"` plus the current
+      `currentVersion`, the client may safely re-read the resource, re-apply
+      its change, and retry with the new version token. No partial write is
+      performed on conflict.
+    - **User-review behavior**: If the conflict indicates the resource was
+      changed by another actor in a way the client cannot reconcile
+      automatically, surface the conflict to the user for review before
+      retrying.
+
+    Financial settlement endpoints are governed by ledger state and
+    idempotency keys, not generic HTTP preconditions.
+paths:
+  /financial-instructions/{id}:
+    get:
+      summary: Get a financial instruction
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Financial instruction
+          headers:
+            ETag:
+              description: Opaque version token for conditional writes.
+              schema:
+                type: string
+            X-Resource-Version:
+              description: Opaque version token for conditional writes.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinancialInstruction'
+        '404':
+          description: Not found
+    patch:
+      summary: Update a financial instruction
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: If-Match
+          in: header
+          required: true
+          description: >-
+            Opaque version token from a prior read. Must match the current
+            resource version or the request fails with 409 Conflict.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FinancialInstructionUpdate'
+      responses:
+        '200':
+          description: Updated financial instruction
+          headers:
+            ETag:
+              schema:
+                type: string
+            X-Resource-Version:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinancialInstruction'
+        '409':
+          description: >-
+            Stale version precondition. No partial write was performed. The
+            response includes the current version so the client can retry
+            after re-reading, or surface the conflict for user review.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionConflict'
+        '412':
+          description: Precondition failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionConflict'
+  /user-preferences:
+    get:
+      summary: Get user preferences
+      responses:
+        '200':
+          description: User preferences
+          headers:
+            ETag:
+              description: Opaque version token for conditional writes.
+              schema:
+                type: string
+            X-Resource-Version:
+              description: Opaque version token for conditional writes.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPreferences'
+    put:
+      summary: Update user preferences
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          description: >-
+            Opaque version token from a prior read. Must match the current
+            resource version or the request fails with 409 Conflict.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserPreferences'
+      responses:
+        '200':
+          description: Updated user preferences
+          headers:
+            ETag:
+              schema:
+                type: string
+            X-Resource-Version:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPreferences'
+        '409':
+          description: >-
+            Stale version precondition. No partial write was performed. The
+            response includes the current version so the client can retry
+            after re-reading, or surface the conflict for user review.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionConflict'
+        '412':
+          description: Precondition failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionConflict'
+components:
+  schemas:
+    FinancialInstruction:
+      type: object
+      properties:
+        id:
+          type: string
+        version:
+          type: string
+          description: Opaque version token for conditional writes.
+        status:
+          type: string
+        amount:
+          type: number
+        currency:
+          type: string
+    FinancialInstructionUpdate:
+      type: object
+      properties:
+        amount:
+          type: number
+        currency:
+          type: string
+        status:
+          type: string
+    UserPreferences:
+      type: object
+      properties:
+        version:
+          type: string
+          description: Opaque version token for conditional writes.
+        locale:
+          type: string
+        timezone:
+          type: string
+        notificationsEnabled:
+          type: boolean
+    VersionConflict:
+      type: object
+      required:
+        - code
+        - currentVersion
+      properties:
+        code:
+          type: string
+          enum:
+            - STALE_VERSION
+        message:
+          type: string
+        currentVersion:
+          type: string
+          description: >-
+            Current opaque version token of the resource. Re-read the resource
+            and retry with this token, or surface the conflict for user review.

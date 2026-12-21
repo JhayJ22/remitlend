@@ -1,0 +1,73 @@
+{
+  "schema_version": { "major": 1, "minor": 0 },
+  "compatibility_rules": {
+    "additive_minor": "May append new fields or emit new event names without altering existing topic arity or field offsets.",
+    "breaking_major": "Any change to topic arity, existing field types, or unit semantics requires bumping major and publishing EventSchemaV{major}."
+  },
+  "envelope": {
+    "topics": ["EventSchemaV1", "event_name:Symbol"],
+    "data": ["schema_major:u32", "schema_minor:u32", "ledger_sequence:u32"]
+  },
+  "contracts": {
+    "lending_pool": {
+      "events": {
+        "Deposit": {
+          "topics": ["Deposit", "provider:Address", "token:Address"],
+          "data": ["amount:i128", "shares_minted:i128"],
+          "units": "exact_integer_stroops"
+        },
+        "Withdraw": {
+          "topics": ["Withdraw", "provider:Address", "token:Address"],
+          "data": ["amount:i128", "shares_burned:i128"],
+          "units": "exact_integer_stroops"
+        },
+        "YieldDistributed": {
+          "topics": ["YieldDistributed", "token:Address"],
+          "data": ["amount:i128"],
+          "units": "exact_integer_stroops"
+        },
+        "PriceUpdated": {
+          "topics": ["PriceUpdated", "token:Address"],
+          "data": ["ledger_seq:u32", "total_managed_assets:i128", "total_shares:i128"],
+          "units": "exact_integer_stroops"
+        },
+        "EmergencySolvencyProof": {
+          "topics": ["EmergencySolvencyProof", "provider:Address", "token:Address"],
+          "data": ["ledger_seq:u32", ["assets_paid:i128", "idle_before:i128", "idle_after:i128", "managed_after:i128"]],
+          "units": "exact_integer_stroops"
+        },
+        "AssetLifecycle": {
+          "topics": ["AssetLifecycle", "token:Address"],
+          "data": ["schema_major:u32", "schema_minor:u32", "version:u32", "from_state:AssetLifecycleState", "to_state:AssetLifecycleState", "actor:Address", "reason:Symbol"]
+        }
+      }
+    },
+    "loan_manager": {
+      "events": {
+        "LoanRequested": {
+          "topics": ["LoanRequested", "loan_id:u32", "borrower:Address"],
+          "data": ["amount:i128"],
+          "units": "exact_integer_stroops"
+        },
+        "LoanApproved": {
+          "topics": ["LoanApproved", "loan_id:u32", "borrower:Address"],
+          "data": ["interest_rate_bps:u32", "term_ledgers:u32"]
+        },
+        "LoanRepaid": {
+          "topics": ["LoanRepaid", "borrower:Address", "loan_id:u32"],
+          "data": ["amount:i128"],
+          "units": "exact_integer_stroops"
+        },
+        "LoanDefaulted": {
+          "topics": ["LoanDefaulted", "loan_id:u32"],
+          "data": ["borrower:Address"]
+        },
+        "LateFeeCharged": {
+          "topics": ["LateFeeCharged", "loan_id:u32"],
+          "data": ["fee_amount:i128"],
+          "units": "exact_integer_stroops"
+        }
+      }
+    }
+  }
+}

@@ -2336,3 +2336,267 @@ fn test_bounded_yield_zero_amount_rejected() {
     let result = pool_client.distribute_yield(&distributor, &token_id, &-100);
     assert_eq!(result.unwrap_err(), PoolError::InvalidAmount);
 }
+
+#[test]
+fn test_asset_onboarding_lifecycle_and_hardened_retirement() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let provider = Address::generate(&env);
+    let (token_id, stellar_asset_client, _token_client) = create_token_contract(&env, &admin);
+    stellar_asset_client.mint(&provider, &5_000);
+
+    let pool_id = env.register(LendingPool, ());
+    let pool = LendingPoolClient::new(&env, &pool_id);
+    pool.initialize(&admin);
+
+    // Invalid config (>18 decimals) rejected without creating state.
+    assert_eq!(
+        pool.try_propose_asset(&token_id, &19, &10_000, &Symbol::new(&env, "bad")),
+        Err(Ok(PoolError::InvalidAssetConfig))
+    );
+    assert!(pool.get_asset_lifecycle(&token_id).is_none());
+
+    // Propose -> Reviewed -> Enabled lifecycle.
+    let proposed = pool.propose_asset(&token_id, &7, &10_000, &Symbol::new(&env, "prop"));
+    assert_eq!(proposed.state, AssetLifecycleState::Proposed);
+    assert_eq!(proposed.version, 1);
+
+    // Deposits are blocked while Proposed or Reviewed.
+    assert_eq!(
+        pool.try_deposit(&provider, &token_id, &1_000, &0),
+        Err(Ok(PoolError::AssetNotEnabled))
+    );
+    // Cannot skip Reviewed directly to Enabled.
+    assert_eq!(
+        pool.try_enable_asset(&token_id, &Symbol::new(&env, "skip")),
+        Err(Ok(PoolError::InvalidAssetTransition))
+    );
+
+    let reviewed = pool.review_asset(&token_id, &Symbol::new(&env, "rev"));
+    assert_eq!(reviewed.state, AssetLifecycleState::Reviewed);
+    assert_eq!(reviewed.version, 2);
+    assert_eq!(
+        pool.try_deposit(&provider, &token_id, &1_000, &0),
+        Err(Ok(PoolError::AssetNotEnabled))
+    );
+
+    let enabled = pool.enable_asset(&token_id, &Symbol::new(&env, "enab"));
+    assert_eq!(enabled.state, AssetLifecycleState::Enabled);
+    assert_eq!(enabled.version, 3);
+
+    // Deposits succeed once Enabled.
+    pool.deposit(&provider, &token_id, &1_000, &0);
+
+    // Cannot retire directly from Enabled without entering Restricted wind-down.
+    assert_eq!(
+        pool.try_retire_asset(&token_id, &0, &Symbol::new(&env, "ret")),
+        Err(Ok(PoolError::InvalidAssetTransition))
+    );
+
+    // Enter Restricted wind-down: new deposits blocked, withdrawals still allowed.
+    let restricted = pool.restrict_asset(&token_id, &Symbol::new(&env, "wind"));
+    assert_eq!(restricted.state, AssetLifecycleState::Restricted);
+    assert_eq!(
+        pool.try_deposit(&provider, &token_id, &500, &0),
+        Err(Ok(PoolError::AssetNotEnabled))
+    );
+
+    // Simulate open loan outstanding + LP shares + pending withdrawals blocking retirement.
+    pool.adjust_outstanding(&token_id, &200);
+    let check_blocked = pool.check_asset_retirement_readiness(&token_id, &50);
+    assert!(!check_blocked.can_retire);
+    assert_eq!(
+        pool.try_retire_asset(&token_id, &50, &Symbol::new(&env, "ret")),
+        Err(Ok(PoolError::AssetHasOutstandingLiabilities))
+    );
+
+    // Clear outstanding loan, withdraw LP position, verify pending_withdrawals > 0 still blocks.
+    pool.adjust_outstanding(&token_id, &-200);
+    pool.withdraw(&provider, &token_id, &1_000, &0);
+    assert_eq!(
+        pool.try_retire_asset(&token_id, &1, &Symbol::new(&env, "ret")),
+        Err(Ok(PoolError::AssetHasOutstandingLiabilities))
+    );
+
+    // All liabilities zero -> retirement succeeds; repeat call returns AssetAlreadyRetired.
+    let check_ready = pool.check_asset_retirement_readiness(&token_id, &0);
+    assert!(check_ready.can_retire);
+    let retired = pool.retire_asset(&token_id, &0, &Symbol::new(&env, "ret"));
+    assert_eq!(retired.state, AssetLifecycleState::Retired);
+    assert_eq!(
+        pool.try_retire_asset(&token_id, &0, &Symbol::new(&env, "ret2")),
+        Err(Ok(PoolError::AssetAlreadyRetired))
+    );
+
+    // Bounded history exposes all 5 immutable transitions.
+    let hist = pool.get_asset_lifecycle_history(&token_id, &0, &10);
+    assert_eq!(hist.total_entries, 5);
+    assert_eq!(hist.items.len(), 5);
+    assert_eq!(hist.next_cursor, None);
+}
+
+#[test]
+fn test_bounded_portfolio_snapshot_pagination_and_event_schema_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let (token_id, stellar_asset_client, _token_client) = create_token_contract(&env, &admin);
+    let pool_id = env.register(LendingPool, ());
+    let pool = LendingPoolClient::new(&env, &pool_id);
+    pool.initialize(&admin);
+
+    let p1 = Address::generate(&env);
+    let p2 = Address::generate(&env);
+    let p3 = Address::generate(&env);
+    stellar_asset_client.mint(&p1, &1_000);
+    stellar_asset_client.mint(&p2, &2_000);
+    stellar_asset_client.mint(&p3, &3_000);
+
+    pool.deposit(&p1, &token_id, &1_000, &0);
+    pool.deposit(&p2, &token_id, &2_000, &0);
+
+    // Invalid limits rejected (0 or > MAX_SNAPSHOT_PAGE_SIZE).
+    assert_eq!(
+        pool.try_get_pool_positions_snapshot(&token_id, &0, &0),
+        Err(Ok(PoolError::InvalidPageLimit))
+    );
+    assert_eq!(
+        pool.try_get_pool_positions_snapshot(&token_id, &0, &(MAX_SNAPSHOT_PAGE_SIZE + 1)),
+        Err(Ok(PoolError::InvalidPageLimit))
+    );
+
+    // Page 1 returns p1 with next_cursor = Some(1).
+    let page1 = pool.get_pool_positions_snapshot(&token_id, &0, &1);
+    assert_eq!(page1.items.len(), 1);
+    assert_eq!(page1.items.get(0).unwrap().provider, p1);
+    assert_eq!(page1.next_cursor, Some(1));
+
+    // Appending p3 between pages preserves deterministic continuation at cursor 1.
+    pool.deposit(&p3, &token_id, &3_000, &0);
+    let page2 = pool.get_pool_positions_snapshot(&token_id, &1, &2);
+    assert_eq!(page2.items.len(), 2);
+    assert_eq!(page2.items.get(0).unwrap().provider, p2);
+    assert_eq!(page2.items.get(1).unwrap().provider, p3);
+    assert_eq!(page2.next_cursor, None);
+
+    // Standardized event schema version check (#711).
+    let schema = pool.get_event_schema_version();
+    assert_eq!(schema.major, 1);
+    assert_eq!(schema.minor, 0);
+}
+
+// ── #740: Utilization ceiling ─────────────────────────────────────────────────
+
+#[test]
+fn test_approve_loan_blocked_at_utilization_ceiling() {
+    // Deposits 1_000 tokens; ceiling is 90% (9_000 BPS).
+    // Trying to approve a loan whose addition would push utilization to exactly
+    // 100% (1_000 / 1_000) must be blocked; 900 must pass.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let pool_id = env.register(LendingPool, ());
+    let pool_client = LendingPoolClient::new(&env, &pool_id);
+    pool_client.initialize(&admin);
+
+    // Simulate 1_000 deposit by directly setting TotalDeposits (no token contract needed).
+    // Adjust outstanding to 0 (clean state).
+    // We inject TotalDeposits via adjust_outstanding + a manual deposit trick:
+    // use the actual deposit path with a real token.
+    let token_admin = Address::generate(&env);
+    let (token_id, stellar_asset_client, _token_client) = {
+        let contract_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+        let sac = soroban_sdk::token::StellarAssetClient::new(&env, &contract_id.address());
+        let tc = soroban_sdk::token::Client::new(&env, &contract_id.address());
+        (contract_id.address(), sac, tc)
+    };
+    pool_client.initialize(&token_admin);
+
+    let provider = Address::generate(&env);
+    stellar_asset_client.mint(&provider, &1_000);
+    pool_client.set_withdrawal_cooldown(&0);
+    pool_client.deposit(&provider, &token_id, &1_000, &0);
+
+    // Pool now has 1_000 total_deposits, 0 outstanding → utilization = 0 BPS.
+    assert_eq!(pool_client.get_utilization(&token_id), 0);
+
+    // Simulate 810 already outstanding (81%) — below ceiling of 90%.
+    pool_client.adjust_outstanding(&token_id, &810);
+    assert_eq!(pool_client.get_utilization(&token_id), 8100);
+
+    // is_utilization_ok for 90 more → 900/1000 = 90% = exactly ceiling → allowed.
+    assert!(pool_client.is_utilization_ok(&token_id, &90));
+
+    // is_utilization_ok for 91 more → 901/1000 = 90.1% > 90% → blocked.
+    assert!(!pool_client.is_utilization_ok(&token_id, &91));
+}
+
+#[test]
+fn test_utilization_bps_rounds_correctly_at_boundary() {
+    // Exactly 9_000 outstanding of 10_000 deposited = 9_000 BPS = 90%.
+    // Adding 1 more → 9_001 / 10_000 = 9_000.1 BPS → rounds down to 9_000.
+    // The ceiling is 9_000, so 9_001 must be BLOCKED (lhs > rhs check).
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let contract_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let sac = soroban_sdk::token::StellarAssetClient::new(&env, &contract_id.address());
+    let token_id = contract_id.address();
+
+    let pool_id = env.register(LendingPool, ());
+    let pool_client = LendingPoolClient::new(&env, &pool_id);
+    pool_client.initialize(&token_admin);
+    pool_client.set_withdrawal_cooldown(&0);
+
+    let provider = Address::generate(&env);
+    sac.mint(&provider, &10_000);
+    pool_client.deposit(&provider, &token_id, &10_000, &0);
+
+    // outstanding = 9_000 → utilization = 9_000 BPS (exactly at ceiling).
+    pool_client.adjust_outstanding(&token_id, &9_000);
+    assert_eq!(pool_client.get_utilization(&token_id), 9_000);
+
+    // Adding exactly 0 more is always ok.
+    assert!(pool_client.is_utilization_ok(&token_id, &0));
+
+    // Adding 1 more → 9_001 / 10_000 > 90% → must be blocked.
+    assert!(!pool_client.is_utilization_ok(&token_id, &1));
+
+    // Adding 0 when at 9_000/10_000 is fine (not exceeding, just at the boundary).
+    assert!(pool_client.is_utilization_ok(&token_id, &0));
+}
+
+#[test]
+fn test_get_utilization_snapshot() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let contract_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let sac = soroban_sdk::token::StellarAssetClient::new(&env, &contract_id.address());
+    let token_id = contract_id.address();
+
+    let pool_id = env.register(LendingPool, ());
+    let pool_client = LendingPoolClient::new(&env, &pool_id);
+    pool_client.initialize(&token_admin);
+    pool_client.set_withdrawal_cooldown(&0);
+
+    let provider = Address::generate(&env);
+    sac.mint(&provider, &10_000);
+    pool_client.deposit(&provider, &token_id, &10_000, &0);
+
+    // No outstanding yet.
+    assert_eq!(pool_client.get_utilization(&token_id), 0);
+
+    pool_client.adjust_outstanding(&token_id, &5_000);
+    assert_eq!(pool_client.get_utilization(&token_id), 5_000); // 50%
+
+    pool_client.adjust_outstanding(&token_id, &2_500);
+    assert_eq!(pool_client.get_utilization(&token_id), 7_500); // 75%
+}

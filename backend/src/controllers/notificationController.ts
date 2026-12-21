@@ -1,8 +1,9 @@
-import { Request, Response } from 'express';
+import type { Request, Response } from 'express';
+import { query } from '../db/connection.js';
 import { notificationService } from '../services/notificationService.js';
-import { asyncHandler } from '../utils/asyncHandler.js';
 import { AppError } from '../errors/AppError.js';
-import { parseCappedLimit } from '../utils/queryHelpers.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
+import { encodeCursor, decodeCursor, parseKeysetParams } from '../utils/pagination.js';
 import logger from '../utils/logger.js';
 import {
   updateNotificationPreferencesSchema,
@@ -10,35 +11,101 @@ import {
 } from '../schemas/notificationSchemas.js';
 
 /**
- * GET /api/notifications
- * Returns the authenticated user's notifications (newest first).
- * Supports filtering by type, status, and date range.
- * Optional query params: ?type=X&status=Y&from=ISO&to=ISO&limit=N (default 50, max 100)
+ * GET /api/v1/notifications
+ *
+ * Returns cursor-paginated notifications for the authenticated user (#744).
+ * Accepts ?cursor, ?snapshot_seq, ?limit, ?type, ?status, ?from, ?to.
+ * Legacy ?page=N triggers a Deprecation header; the offset value is ignored.
  */
 export const getNotifications = asyncHandler(async (req: Request, res: Response) => {
   const userId = req.user?.publicKey;
   if (!userId) throw AppError.unauthorized('Authentication required');
 
-  const limit = parseCappedLimit(req, 50);
-  const type = req.query.type as string | undefined;
-  const status = req.query.status as string | undefined;
-  const from = req.query.from as string | undefined;
-  const to = req.query.to as string | undefined;
-
-  // Validate date formats
-  if (from && Number.isNaN(Date.parse(from))) {
-    throw AppError.badRequest("Invalid 'from' date format");
-  }
-  if (to && Number.isNaN(Date.parse(to))) {
-    throw AppError.badRequest("Invalid 'to' date format");
+  // ── Deprecation header for legacy ?page=N callers ───────────────────────
+  if (typeof req.query.page !== 'undefined') {
+    res.set('Deprecation', 'true');
+    res.set('Sunset', process.env.API_LEGACY_SUNSET ?? 'Fri, 31 Jul 2027 00:00:00 GMT');
+    res.set('Link', '</api/v1/notifications>; rel="successor-version"; title="Cursor pagination"');
   }
 
-  const [notifications, unreadCount] = await Promise.all([
-    notificationService.getNotificationsForUser(userId, limit, type, status, from, to),
+  const { snapshotSeq: parsedSnapshotSeq, cursor: parsedCursor, limit } = parseKeysetParams(
+    typeof req.query.snapshot_seq === 'string' ? req.query.snapshot_seq : null,
+    typeof req.query.cursor === 'string' ? req.query.cursor : null,
+    typeof req.query.limit === 'string' ? req.query.limit : null,
+  );
+
+  const type   = typeof req.query.type   === 'string' ? req.query.type   : null;
+  const status = typeof req.query.status === 'string' ? req.query.status : null;
+  const from   = typeof req.query.from   === 'string' ? req.query.from   : null;
+  const to     = typeof req.query.to     === 'string' ? req.query.to     : null;
+
+  if (from && Number.isNaN(Date.parse(from))) throw AppError.badRequest("Invalid 'from' date format");
+  if (to   && Number.isNaN(Date.parse(to)))   throw AppError.badRequest("Invalid 'to' date format");
+
+  // Pin snapshot seq on first page
+  let snapshotSeq = parsedSnapshotSeq;
+  if (snapshotSeq === BigInt(0)) {
+    const r = await query(
+      `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM notifications WHERE user_id = $1`,
+      [userId],
+    );
+    snapshotSeq = BigInt(r.rows[0]?.max_seq ?? 0);
+  }
+
+  // Decode cursor
+  const decoded = parsedCursor ? decodeCursor(parsedCursor) : null;
+
+  const params: unknown[] = [userId];
+  let where = `user_id = $1`;
+
+  params.push(snapshotSeq.toString());
+  where += ` AND seq <= $${params.length}`;
+
+  if (decoded) {
+    params.push(decoded.createdAt.toISOString(), decoded.createdAt.toISOString(), decoded.seq.toString());
+    where += ` AND (created_at < $${params.length - 2} OR (created_at = $${params.length - 1} AND seq < $${params.length}))`;
+  }
+  if (type)   { params.push(type);   where += ` AND type = $${params.length}`; }
+  if (status) { params.push(status); where += ` AND status = $${params.length}`; }
+  if (from)   { params.push(new Date(from).toISOString()); where += ` AND created_at >= $${params.length}`; }
+  if (to)     { params.push(new Date(to).toISOString());   where += ` AND created_at <= $${params.length}`; }
+
+  params.push(limit + 1);
+
+  const [result, unreadResult] = await Promise.all([
+    query(
+      `SELECT id, user_id, type, title, message, loan_id, action_url, read, status, created_at, seq
+         FROM notifications WHERE ${where}
+         ORDER BY created_at DESC, seq DESC
+         LIMIT $${params.length}`,
+      params,
+    ),
     notificationService.getUnreadCount(userId),
   ]);
 
-  res.json({ success: true, data: { notifications, unreadCount } });
+  const rows = result.rows;
+  const hasNext = rows.length > limit;
+  const data = hasNext ? rows.slice(0, limit) : rows;
+
+  let nextCursor: string | null = null;
+  if (hasNext && data.length > 0) {
+    const last = data[data.length - 1] as Record<string, unknown>;
+    nextCursor = encodeCursor(new Date(last.created_at as string), BigInt(last.seq as string));
+  }
+
+  res.json({
+    success: true,
+    data: {
+      notifications: data,
+      unreadCount: unreadResult,
+    },
+    pageInfo: {
+      hasNext,
+      nextCursor,
+      snapshotSeq: snapshotSeq.toString(),
+      limit,
+    },
+  });
 });
 
 /**

@@ -8,25 +8,94 @@
  * explicitly reveals them.
  */
 
-export type RemittanceStatus =
-  | 'pending'
-  | 'processing'
-  | 'completed'
-  | 'failed';
+export type CorridorStatus = "active" | "deprecated" | "retired";
+export type ProviderAvailabilityStatus = "available" | "degraded" | "unavailable";
+export type FxQuoteStatus = "active" | "authorized" | "settled" | "expired" | "cancelled";
+export type PayoutAttemptState =
+  | "pre_submission"
+  | "submitted"
+  | "ambiguous_in_flight"
+  | "settled"
+  | "failed_retryable"
+  | "failed_terminal";
+
+export interface FxQuote {
+  id: string;
+  corridorId: string | null;
+  corridorVersion: number | null;
+  sendCurrency: string;
+  payoutCurrency: string;
+  sendAmountMinor: string;
+  quoteSource: string;
+  quotedRateScaled: string;
+  rateScale: string;
+  spreadBps: number;
+  quotedPayoutMinor: string;
+  status: FxQuoteStatus;
+  expiresAt: string;
+  realizedRateScaled: string | null;
+  realizedPayoutMinor: string | null;
+  rateVarianceBps: number | null;
+}
+
+export interface FeeLineItem {
+  component: "platform" | "provider" | "network" | "fx";
+  label: string;
+  fixedMinor: string;
+  rateBps: number;
+  amountMinor: string;
+}
+
+export interface FeeDisclosure {
+  tariffId: string;
+  corridorId: string;
+  tariffVersion: number;
+  currency: string;
+  sendAmountMinor: string;
+  platformFeeMinor: string;
+  providerFeeMinor: string;
+  networkFeeMinor: string;
+  fxFeeMinor: string;
+  totalFeeMinor: string;
+  totalPayableMinor: string;
+  breakdown: FeeLineItem[];
+  reconciles: boolean;
+}
+
+export interface CorridorCatalogEntry {
+  corridorId: string;
+  version: number;
+  originCountry: string;
+  destinationCountry: string;
+  sendCurrency: string;
+  payoutCurrency: string;
+  /** Exact integer minor units (stroops, 10^7 = 1 unit). */
+  minAmountMinor: string;
+  /** Exact integer minor units (stroops, 10^7 = 1 unit). */
+  maxAmountMinor: string;
+  kycTierRequired: "basic" | "standard" | "enhanced";
+  settlementMinSeconds: number;
+  settlementMaxSeconds: number;
+  settlementWindowLabel: string;
+  providerId: string;
+  providerStatus: ProviderAvailabilityStatus;
+  status: CorridorStatus;
+}
+
+export type RemittanceStatus = "pending" | "processing" | "completed" | "failed";
 
 /**
  * Fields on a remittance that are considered sensitive and therefore subject
  * to progressive disclosure (masked by default, revealed on explicit action).
  */
 export const SENSITIVE_REMITTANCE_FIELDS = [
-  'recipientName',
-  'recipientAccount',
-  'recipientBank',
-  'reference',
+  "recipientName",
+  "recipientAccount",
+  "recipientBank",
+  "reference",
 ] as const;
 
-export type SensitiveRemittanceField =
-  (typeof SENSITIVE_REMITTANCE_FIELDS)[number];
+export type SensitiveRemittanceField = (typeof SENSITIVE_REMITTANCE_FIELDS)[number];
 
 /**
  * A remittance record as returned by the API. The shape is unchanged; the
@@ -54,9 +123,7 @@ export interface Remittance {
  * Per-field disclosure state for a single remittance. Kept as a plain map so
  * it can be persisted in component state without changing the API shape.
  */
-export type RemittanceDisclosureState = Partial<
-  Record<SensitiveRemittanceField, boolean>
->;
+export type RemittanceDisclosureState = Partial<Record<SensitiveRemittanceField, boolean>>;
 
 /**
  * Bounded rendering limits for remittance lists. Prevents unbounded lists and
@@ -84,10 +151,10 @@ export function clampRemittancePageSize(requested?: number): number {
  * rendered output does not leak the length of the underlying value.
  */
 export function maskSensitiveValue(value?: string | null): string {
-  if (value === undefined || value === null || value === '') {
-    return '\u2014';
+  if (value === undefined || value === null || value === "") {
+    return "\u2014";
   }
-  return '\u2022'.repeat(8);
+  return "\u2022".repeat(8);
 }
 
 /**
@@ -101,7 +168,7 @@ export function resolveSensitiveDisplay(
 ): string {
   const raw = remittance[field];
   if (disclosure[field] === true) {
-    return raw === undefined || raw === null || raw === '' ? '\u2014' : raw;
+    return raw === undefined || raw === null || raw === "" ? "\u2014" : raw;
   }
   return maskSensitiveValue(raw);
 }
@@ -142,12 +209,7 @@ export interface DepositPoolAllocation {
  * rather than reporting a blanket success or failure.
  */
 export type DepositWorkflowStatus =
-  | 'idle'
-  | 'validating'
-  | 'submitting'
-  | 'partial'
-  | 'succeeded'
-  | 'failed';
+  "idle" | "validating" | "submitting" | "partial" | "succeeded" | "failed";
 
 /**
  * Per-pool outcome, used for retry and rollback decisions. `retryable` marks
@@ -156,7 +218,7 @@ export type DepositWorkflowStatus =
  */
 export interface DepositPoolResult {
   poolId: string;
-  status: 'pending' | 'succeeded' | 'failed';
+  status: "pending" | "succeeded" | "failed";
   /** Structured, machine-readable error code (never a raw message). */
   errorCode?: string;
   retryable?: boolean;
@@ -174,14 +236,14 @@ export const DEPOSIT_MAX_RETRIES = 3;
  * callers can branch on them without string matching.
  */
 export type DepositErrorCode =
-  | 'unauthorized'
-  | 'invalid_amount'
-  | 'invalid_pool'
-  | 'duplicate_pool'
-  | 'too_many_pools'
-  | 'insufficient_balance'
-  | 'dependency_failure'
-  | 'stale_state';
+  | "unauthorized"
+  | "invalid_amount"
+  | "invalid_pool"
+  | "duplicate_pool"
+  | "too_many_pools"
+  | "insufficient_balance"
+  | "dependency_failure"
+  | "stale_state";
 
 /**
  * Validate a multi-pool deposit request before any network call is made.
@@ -194,25 +256,25 @@ export function validateDepositAllocations(
   options?: { authorized?: boolean },
 ): DepositErrorCode | null {
   if (options?.authorized === false) {
-    return 'unauthorized';
+    return "unauthorized";
   }
   if (allocations.length === 0) {
-    return 'invalid_pool';
+    return "invalid_pool";
   }
   if (allocations.length > DEPOSIT_MAX_POOLS) {
-    return 'too_many_pools';
+    return "too_many_pools";
   }
   const seen = new Set<string>();
   for (const allocation of allocations) {
     if (!allocation.poolId) {
-      return 'invalid_pool';
+      return "invalid_pool";
     }
     if (seen.has(allocation.poolId)) {
-      return 'duplicate_pool';
+      return "duplicate_pool";
     }
     seen.add(allocation.poolId);
     if (!isPositiveIntegerString(allocation.amount)) {
-      return 'invalid_amount';
+      return "invalid_amount";
     }
   }
   return null;
@@ -231,11 +293,8 @@ export function isPositiveIntegerString(value: string): boolean {
  * Decide whether a failed pool result may be retried. Only transient
  * dependency failures are retryable, and only while under the retry budget.
  */
-export function canRetryPoolResult(
-  result: DepositPoolResult,
-  attempt: number,
-): boolean {
-  if (result.status !== 'failed' || result.retryable !== true) {
+export function canRetryPoolResult(result: DepositPoolResult, attempt: number): boolean {
+  if (result.status !== "failed" || result.retryable !== true) {
     return false;
   }
   return attempt < DEPOSIT_MAX_RETRIES;
@@ -250,18 +309,18 @@ export function aggregateDepositStatus(
   results: readonly DepositPoolResult[],
 ): DepositWorkflowStatus {
   if (results.length === 0) {
-    return 'idle';
+    return "idle";
   }
-  const succeeded = results.filter((r) => r.status === 'succeeded').length;
-  const failed = results.filter((r) => r.status === 'failed').length;
+  const succeeded = results.filter((r) => r.status === "succeeded").length;
+  const failed = results.filter((r) => r.status === "failed").length;
   if (failed === 0 && succeeded === results.length) {
-    return 'succeeded';
+    return "succeeded";
   }
   if (succeeded > 0 && failed > 0) {
-    return 'partial';
+    return "partial";
   }
   if (failed === results.length) {
-    return 'failed';
+    return "failed";
   }
-  return 'submitting';
+  return "submitting";
 }

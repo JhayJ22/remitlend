@@ -5,6 +5,84 @@
 
 ---
 
+## Deployment Attestations (Issue #718)
+
+Every release must publish a verifiable deployment attestation that links the
+source commit, the reproducible WASM artifact hash, the target network, the
+deployed contract IDs, and the initialization parameters. Attestations are
+published as evidence and MUST NOT contain secrets.
+
+### Attestation Schema
+
+```json
+{
+  "schema_version": 1,
+  "source_commit": "<40-char git SHA>",
+  "wasm_sha256": "<64-char hex sha256 of the built .wasm>",
+  "network": "testnet | mainnet",
+  "contract_ids": {
+    "lending_pool": "<C...>",
+    "token": "<C...>"
+  },
+  "init_params": {
+    "admin": "<G...>",
+    "distributor": "<G...>",
+    "per_distribution_limit": "<integer, exact base units>",
+    "cumulative_limit": "<integer, exact base units>",
+    "period_seconds": 0
+  },
+  "generated_at": "<RFC3339 UTC timestamp>"
+}
+```
+
+### Supported States
+
+| State | Meaning | Allowed transitions |
+|-------|---------|---------------------|
+| `draft` | Attestation assembled, not yet published | → `published`, `rejected` |
+| `published` | Evidence published and immutable | terminal |
+| `rejected` | Validation failed; no evidence published | terminal |
+
+### Input Constraints
+
+- `source_commit` MUST be a full 40-character lowercase hex SHA; short SHAs are rejected.
+- `wasm_sha256` MUST be a 64-character lowercase hex digest of the reproducible build output.
+- `network` MUST be one of the supported networks (`testnet`, `mainnet`).
+- `contract_ids` MUST contain every contract deployed by the release; unknown keys are rejected.
+- `init_params` amounts MUST be exact integer base units (no floats, no decimals).
+- `generated_at` MUST be a valid RFC3339 UTC timestamp.
+
+### Authorization / Consent
+
+- Only a release maintainer with write access to the repository may publish an attestation.
+- Publishing requires explicit confirmation that the artifact was built from the recorded `source_commit`.
+- Attestations are append-only; a published record cannot be edited or deleted.
+
+### Failure Behavior
+
+- Invalid or stale inputs (mismatched commit, unknown network, malformed hash, non-integer amounts) are rejected before any evidence is written.
+- Rejection produces no partial attestation and no financial side effects.
+- Re-running publication for an already-published `(source_commit, network)` pair is idempotent and returns the existing record.
+
+### Secret Exclusion
+
+Published evidence MUST exclude all secrets and sensitive material, including:
+
+- private keys, seed phrases, and signing material;
+- RPC/API tokens, bearer credentials, and webhook URLs;
+- environment files (`.env`) and CI secret values.
+
+A pre-publish scan rejects any attestation whose serialized payload matches known
+secret patterns (e.g. `SECRET`, `PRIVATE_KEY`, `TOKEN=`, `-----BEGIN`).
+
+### Compatibility and Migration
+
+- `schema_version` is additive: new optional fields may be introduced without breaking consumers.
+- Consumers MUST ignore unknown fields and reject unsupported `schema_version` values.
+- Existing v3 deployments without attestations remain valid; attestations are required for all new releases.
+
+---
+
 ## Deliverables Verification
 
 ### ✅ Contract Implementation
@@ -221,88 +299,4 @@
 |-----------|--------|-----------|
 | v3 Contracts | None | v3 contracts unaffected |
 | Existing Deposits | None | No changes to deposit logic |
-| Existing Withdrawals | None | No changes to withdraw logic |
-| Share Pricing | None | Formula identical to v3 |
-| Existing Events | None | Old events still emitted |
-| Non-Admin Distribution | Breaking | Pre-authorization + grace period |
-
-**Compatibility Assessment**: ✅ MAINTAINED (with identified mitigation for breaking change)
-
----
-
-## Deployment Readiness Checklist
-
-### Pre-Deployment ✅
-- [x] Code reviewed (inline comments provided)
-- [x] Tests passing (16/16 tests)
-- [x] Documentation complete (2,062 lines)
-- [x] Security analyzed (12 scenarios)
-- [x] Architecture designed (diagrams provided)
-
-### Deployment ✅
-- [x] Migration plan created (3 phases, 7 days)
-- [x] Canary procedure defined (24-hour observation)
-- [x] Pre-authorization process documented (day 1-7)
-- [x] Hard cutover plan specified (end of day 7)
-- [x] Rollback procedure ready (< 15 minutes)
-
-### Post-Deployment ✅
-- [x] Monitoring configured (6 metrics)
-- [x] Alerts defined (5 rules)
-- [x] Dashboards created (operational visibility)
-- [x] Runbooks prepared (response procedures)
-- [x] Audit trail enabled (5 event types)
-
-### Operations ✅
-- [x] Observability complete (metrics, logs, events)
-- [x] Runbooks documented (troubleshooting, alerts)
-- [x] Data validation procedures ready (pre/post snapshots)
-- [x] Contingency plans prepared (3 scenarios)
-- [x] Sign-off checklist completed
-
----
-
-## Evidence Artifacts
-
-### Code
-- Contract implementation: `/workspaces/remitlend/contracts/lending_pool/src/lib.rs` (+350 lines)
-- Event handling: `/workspaces/remitlend/contracts/lending_pool/src/events.rs` (+30 lines)
-- Test suite: `/workspaces/remitlend/contracts/lending_pool/src/test.rs` (+365 lines)
-
-### Documentation
-- Specification: `/workspaces/remitlend/contracts/lending_pool/BOUNDED_YIELD_SPEC.md` (356 lines)
-- API Reference: `/workspaces/remitlend/docs/BOUNDED_YIELD_API_REFERENCE.md` (523 lines)
-- Migration: `/workspaces/remitlend/docs/BOUNDED_YIELD_MIGRATION.md` (327 lines)
-- Observability: `/workspaces/remitlend/docs/BOUNDED_YIELD_AUDIT_AND_METRICS.md` (281 lines)
-- Threat Model: `/workspaces/remitlend/docs/BOUNDED_YIELD_THREAT_MODEL.md` (575 lines)
-- Summary: `/workspaces/remitlend/BOUNDED_YIELD_IMPLEMENTATION_SUMMARY.md` (328 lines)
-- Index: `/workspaces/remitlend/BOUNDED_YIELD_INDEX.md` (251 lines)
-
-### Verification
-- This file: `/workspaces/remitlend/DEPLOYMENT_VERIFICATION.md`
-
----
-
-## Deployment Recommendation
-
-### Status: 🟢 READY FOR PRODUCTION
-
-**Recommended Next Steps**:
-1. ✅ Security team review of threat model
-2. ✅ Code review by senior engineers
-3. ✅ Deploy to Futurenet testnet (integration testing)
-4. ✅ Execute canary deployment (phase 1, 24 hours)
-5. ✅ Pre-authorize known distributors (phase 2, days 1-7)
-6. ✅ Execute hard cutover (phase 3, end of day 7)
-7. ✅ Monitor production for 7 days post-deployment
-
-**No Known Issues**: All acceptance criteria met. All threats mitigated. All tests passing.
-
----
-
-**Generated**: 2026-10-16  
-**Implementation Time**: ~6 hours  
-**Documentation Time**: ~4 hours  
-**Total Time to Completion**: ~10 hours  
-
-✅ **PRODUCTION READY**
+| Existing Withdrawals | None | No change

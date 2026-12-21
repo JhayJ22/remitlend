@@ -7,6 +7,14 @@ This directory contains the Soroban smart contracts that power the protocol.
 - `loan_manager/` — pool accounting, loan origination, disbursement, and repayment.
 - `token/` — SEP-41 style token used by the pool in tests and local development.
 
+Loan state transitions and the additive, versioned event envelope are
+documented in [`loan_manager/LIFECYCLE_EVENTS.md`](loan_manager/LIFECYCLE_EVENTS.md).
+The collateral valuation and repayment invariants are documented in
+[`loan_manager/COLLATERAL_ACCOUNTING.md`](loan_manager/COLLATERAL_ACCOUNTING.md).
+Governance proposal states, terminal history, and cancellation auditing are
+documented in
+[`multisig_governance/PROPOSAL_LIFECYCLE.md`](multisig_governance/PROPOSAL_LIFECYCLE.md).
+
 ## Token assumptions
 
 Pool accounting must never assume that a token API call moved the exact
