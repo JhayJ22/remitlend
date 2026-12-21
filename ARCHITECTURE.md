@@ -54,6 +54,48 @@ Allow a borrower to request hardship assistance, attach a reason and supporting 
 ### Supported states
 Hardship requests move through an explicit, auditable state machine:
 
+## Consistency boundaries for financial read projections
+
+Financial data flows through several layers: on-chain contract state, backend
+records, indexer projections, caches, and analytical models. Each critical
+entity has exactly one system of record; every other representation is a
+derived projection with an explicit owner, consistency model, freshness
+contract, rebuild path, and mutation boundary. New features must read from the
+authoritative source or from a projection whose freshness contract is surfaced
+to the caller.
+
+### Entity ownership map
+
+| Entity / field | System of record | Derived projections (owner) | Consistency model | Freshness contract | Rebuild path | Mutation boundary |
+| --- | --- | --- | --- | --- | --- | --- |
+| Loan state (`status`, `principal`, `outstanding`, `dueDate`) | On-chain loan contract | Backend loan record (backend API); indexer `loans` table (indexer); analytical loan model (analytics) | Eventually consistent | API exposes `finality` (`pending`/`finalized`) and `asOf` block/timestamp; UI shows stale/finality badge when not finalized | Replay contract events from genesis/last checkpoint into indexer table, then reconcile against contract reads | Only contract entry points mutate loan state; backend/indexer/analytics are read-only mirrors |
+| Balances (`available`, `pending`, `currency`) | On-chain ledger / backend ledger record (authoritative per account type) | Indexer `balances` table (indexer); cached balance snapshot (frontend cache); analytical balance model (analytics) | Eventually consistent | API exposes `asOf` and `finality`; cached values carry explicit stale warning in UI | Recompute from ledger entries / replay indexer events; reconcile against authoritative ledger read | Mutations only via ledger/transfer endpoints with idempotency keys; projections never write back |
+| Remittance evidence (`reference`, `amount`, `status`, `evidenceRef`) | Backend remittance record (backend API) | Indexer `remittances` table (indexer); analytical remittance model (analytics) | Read-your-writes for the submitting client; eventually consistent for other readers | API exposes `status` and `updatedAt`; UI surfaces pending/final status and stale warning for cached evidence | Rebuild indexer projection from backend remittance events; reconcile counts/amounts against backend records | Only remittance submission/confirmation endpoints mutate evidence; projections are append-only mirrors |
+| Lender positions (`supplied`, `borrowed`, `accruedInterest`) | On-chain position contract | Indexer `lender_positions` table (indexer); analytical position model (analytics) | Eventually consistent | API exposes `asOf` block and `finality`; UI shows finality boundary for non-finalized positions | Replay position events into indexer table; reconcile against contract position reads | Only contract entry points mutate positions; projections never mutate source-of-truth records |
+
+### Rules
+
+- **Single authority per field.** Every listed field identifies one system of
+  record and any derived projections. No projection may be treated as
+authoritative for a field it mirrors.
+- **Freshness and finality exposure.** APIs and UI expose the required
+  freshness or finality boundary (`asOf`, `finality`, `updatedAt`) for
+  eventually consistent values. Consumers must not present eventually
+  consistent values as final without that boundary.
+- **Rebuild isolation and reconciliation.** Projection rebuilds are read-only
+  with respect to source-of-truth records: they may replace projection rows but
+  must never mutate authoritative records. Every rebuild has a reconciliation
+  path that compares projection output against the system of record and reports
+  divergence.
+- **Ownership and divergence tests for new read models.** Any new read model
+  must declare an owner and include a test that exercises source/projection
+  divergence (e.g. projection lagging or disagreeing with the authority) to
+  ensure the freshness boundary is surfaced.
+- **Keeping this map current.** This map is reviewed against current API
+  routes, indexer tables, and contract entry points, and is updated whenever
+  ownership or projection boundaries change.
+
+## Compatibility and migration
 | State | Meaning | Allowed transitions |
 | --- | --- | --- |
 | `draft` | Borrower is composing the request; not yet submitted. | `submitted`, `cancelled` |

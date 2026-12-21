@@ -104,6 +104,71 @@ rejected with 400 before the action transitions to `executing`.
 
 ---
 
+## Dependency-Specific Degraded Modes
+
+> Issue #989 — Capability matrix for critical dependency outages
+
+A generic "unhealthy" state does not tell operators which capabilities remain
+safe. The matrix below defines, per critical dependency, what reads are
+allowed, what writes are blocked, the retry policy, and the signal that
+indicates recovery. Liveness and readiness are kept distinct: a process is
+**live** as long as its event loop responds, even when an optional dependency
+is unavailable. Readiness reflects whether the process can serve authoritative
+state.
+
+### Capability Matrix
+
+| Dependency | Allowed reads | Blocked writes | Retry policy | Recovery signal |
+|---|---|---|---|---|
+| **RPC** (chain node) | Cached/checkpointed chain state, tagged with source checkpoint and age | All on-chain mutations (`loan_state_replay`, `loan_event_retry`, `cross_contract_reconcile`) fail closed | Exponential backoff with jitter, capped at 30s; circuit opens after 5 consecutive failures | RPC health probe succeeds and indexer backlog converges to zero |
+| **Database** (Postgres) | None — authoritative state unavailable; any cached response is tagged stale | All recovery actions and financial mutations fail closed (503) | Immediate fail; no retry loop inside request path | Connection pool healthy and pending migration/backlog checks pass |
+| **Redis** (cache/queue) | Authoritative DB reads only; cached reads tagged with checkpoint + age | Queue-backed writes fail closed; idempotency cache bypassed to DB unique constraint | Short retry (3 attempts, 250ms) then degrade to DB path | Redis ping succeeds and queue backlog drains below threshold |
+| **Provider** (external oracle/price) | Last known good snapshot tagged with source checkpoint and age; never silently treated as fresh | Provider-dependent mutations fail closed | Exponential backoff capped at 60s; stale threshold triggers degraded state | Provider health check passes and fresh snapshot age within tolerance |
+
+### Health and Readiness Semantics
+
+- **Liveness** (`/health/live`): returns `200` while the process event loop is
+  responsive. An unavailable optional dependency (Redis, provider) must **not**
+  mark the process dead.
+- **Readiness** (`/health/ready`): returns `503` when an authoritative
+  dependency (database, RPC) is unavailable, or when a required backlog has not
+  converged. Optional dependency degradation is reported in the body as
+  `degraded` without failing readiness unless the capability is required for the
+  current request class.
+
+### Stale Data and Fail-Closed Mutations
+
+- Any response served from cache or a last-known-good snapshot must include the
+  source checkpoint and age (e.g. `source_checkpoint`, `age_seconds`). Stale
+  financial state is never presented as fresh.
+- Mutations that depend on authoritative state fail closed with `503` when that
+  state is unavailable. There is no silent fallback to stale financial state.
+
+### Recovery Convergence
+
+A dependency returns to `normal` only after **both** conditions hold:
+
+1. The dependency health probe passes, and
+2. Any associated backlog (indexer lag, queue depth, reconciliation
+   discrepancies) has converged below its threshold.
+
+Until both pass, the system remains in `degraded` and continues to tag stale
+reads and reject unsafe mutations.
+
+### Operator Response
+
+1. Identify the failing dependency from the readiness body (`degraded` list).
+2. Confirm liveness is still `200`; do not restart the process for an optional
+   dependency outage.
+3. For RPC/provider outages, wait for the recovery signal (probe + backlog
+   convergence) before issuing recovery actions.
+4. For database outages, treat all mutations as blocked; do not attempt
+   recovery actions until the pool is healthy.
+5. Use the signed recovery actions below only after the dependency reports
+   healthy and backlog has converged.
+
+---
+
 ## Supported Action Types
 
 | `action_type` | Description |
@@ -494,5 +559,6 @@ endpoints (actor, method+path, sanitized body, IP, HTTP status).
    re-executing the action. The `idempotency_key` UNIQUE constraint on the table
    provides a database-level second line of defence.
 5. The claim transition (`pending → executing`) is a single conditional UPDATE.
+   Concurrent or replayed executions cannot bo
    Concurrent or replayed executions cannot both claim the same action.
   if (Array
