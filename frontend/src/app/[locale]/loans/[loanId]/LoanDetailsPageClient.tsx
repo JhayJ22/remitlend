@@ -19,6 +19,7 @@ import { Breadcrumbs } from "../../../components/global_ui/Breadcrumbs";
 import { rowsToCsv } from "../../../utils/csv";
 import { downloadSignedCsv } from "../../../utils/statementExport";
 import { StatementVerificationNotice } from "../../../components/security/StatementVerificationNotice";
+import { RepaymentSchedulePreviewPanel } from "../../../components/borrower/RepaymentSchedulePreviewPanel";
 import { useDepositCollateral, useReleaseCollateral } from "@/app/hooks/useApi";
 
 import CollateralActionModal from "@/app/components/transaction/CollateralActionModal";
@@ -463,6 +464,8 @@ export function LoanDetailsPageClient() {
         newDueDateLabel={t("extension.newDueDate")}
         busyLabel={t("common.confirming")}
       />
+
+      <RepaymentSchedulePreviewPanel loanId={loanId} isActive={canManageApprovedLoan} />
     </section>
   );
 

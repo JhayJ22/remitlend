@@ -79,11 +79,24 @@ Content-Type: application/json
 ```
 The response payload itself is unchanged; only headers signal deprecation.
 
+## Machine-Readable Version Manifest (Issue #725)
+
+`GET /api/v1/meta/versions` returns a machine-readable manifest for clients/ops:
+
+- `currentVersion`, `minApiVersion`, `maxApiVersion`
+- `versions[]`: per-surface status (`current`/`deprecated`), `basePath`, `sunsetAt`, `successor`, `deprecated`
+- `capabilities`: feature capability support states (authentication, idempotency, rate limits, webhook verification, privacy controls, recovery)
+- `generatedAt`: response generation timestamp for cache freshness auditing
+- HTTP cache headers: `Cache-Control: public, max-age=300, stale-while-revalidate=60`
+
+The manifest must never advertise deprecated functionality as current. `/version` also includes the same manifest under `supportedVersions`.
+
 ## Future Versions
 When `v2` is released:
-- `v1` will receive deprecation headers pointing to `v2`
-- Legacy `/api/*` will continue routing to `v1` until v1's sunset date
-- Similar 1-year deprecation window for `v1`
+- add `v2` as `current` in the manifest and move `v1` to `deprecated` with a real `sunsetAt`
+- keep deprecated entries explicit (never `status: current`)
+- update legacy deprecation `Link`/`Sunset` headers to point to the active successor
+- verify cache freshness (`generatedAt` + `Cache-Control`) in tests
 
 ## FAQ
 

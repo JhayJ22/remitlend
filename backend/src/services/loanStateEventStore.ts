@@ -322,3 +322,23 @@ export const replayLoanState = async (loanId: number): Promise<ReplaySnapshot> =
     return foldLoanState([]);
   }
 };
+
+/**
+ * Incident-scoped event reader used by incident evidence bundles (#867).
+ *
+ * Returns the most recent bounded loan-state events linked to an incident
+ * reference — read-only projection over loan_state_events.
+ */
+export const loanStateEventStore = {
+  async getEventsForIncident(incidentRef: string): Promise<LoanStateEvent[]> {
+    const result = await query(
+      `SELECT *
+         FROM loan_state_events
+        WHERE incident_ref = $1
+        ORDER BY created_at DESC
+        LIMIT 50`,
+      [incidentRef],
+    );
+    return result.rows as unknown as LoanStateEvent[];
+  },
+};

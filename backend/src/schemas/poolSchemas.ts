@@ -30,4 +30,14 @@ export const getDepositorYieldHistorySchema = z.object({
   }),
 });
 
+export const compareLiquidityForecastSchema = z.object({
+  forecastId: z.string().min(1, 'forecastId is required'),
+  horizonLabel: z.enum(['IMMEDIATE', '7D', '30D', '90D', 'FULL_MATURITY']),
+  actualRedeemedStroops: z.string().regex(/^\d+$/, 'actualRedeemedStroops must be a non-negative integer string'),
+  actualSettledAt: z.string().refine((v) => !Number.isNaN(Date.parse(v)), {
+    message: 'actualSettledAt must be a valid ISO-8601 timestamp',
+  }),
+  txHash: z.string().min(1, 'txHash is required').max(128),
+});
+
 export { submitTxSchema };

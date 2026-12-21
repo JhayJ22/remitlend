@@ -5,7 +5,21 @@ import {
   getRemittance,
   submitRemittanceTransaction,
 } from '../controllers/remittanceController.js';
-import { requireJwtAuth, requireScopes } from '../middleware/jwtAuth.js';
+import {
+  listCorridorsHandler,
+  getCorridorHandler,
+  publishCorridorVersionHandler,
+  createFxQuoteHandler,
+  getFxQuoteHandler,
+  reconcileFxQuoteHandler,
+  getFeeDisclosureHandler,
+  publishTariffVersionHandler,
+  listCorridorProvidersHandler,
+  updateProviderHealthHandler,
+  initiatePayoutFailoverHandler,
+  transitionPayoutAttemptHandler,
+} from '../controllers/corridorController.js';
+import { requireJwtAuth, requireRoles, requireScopes } from '../middleware/jwtAuth.js';
 import { idempotencyMiddleware } from '../middleware/idempotency.js';
 import { validate } from '../middleware/validation.js';
 import { abuseTelemetryGuard } from '../middleware/abuseTelemetry.js';
@@ -143,6 +157,33 @@ router.get(
   getRemittances,
 );
 
+router.get('/corridors', listCorridorsHandler);
+router.get('/corridors/:corridorId', getCorridorHandler);
+router.post('/corridors', requireJwtAuth, requireRoles('admin'), publishCorridorVersionHandler);
+router.get('/corridors/:corridorId/fee-disclosure', getFeeDisclosureHandler);
+router.post(
+  '/corridors/:corridorId/tariffs',
+  requireJwtAuth,
+  requireRoles('admin'),
+  publishTariffVersionHandler,
+);
+router.get('/corridors/:corridorId/providers', listCorridorProvidersHandler);
+router.patch(
+  '/corridors/:corridorId/providers/:providerId/health',
+  requireJwtAuth,
+  requireRoles('admin'),
+  updateProviderHealthHandler,
+);
+
+router.post('/quotes', requireJwtAuth, requireScopes('write:remittances'), createFxQuoteHandler);
+router.get('/quotes/:quoteId', requireJwtAuth, requireScopes('read:remittances'), getFxQuoteHandler);
+router.post(
+  '/quotes/:quoteId/reconcile',
+  requireJwtAuth,
+  requireRoles('admin'),
+  reconcileFxQuoteHandler,
+);
+
 /**
  * @swagger
  * /remittances/{id}:
@@ -237,6 +278,20 @@ router.post(
   idempotencyMiddleware,
   abuseTelemetryGuard('remittance_submit'),
   submitRemittanceTransaction,
+);
+
+router.post(
+  '/:id/payout/failover',
+  requireJwtAuth,
+  requireScopes('write:remittances'),
+  initiatePayoutFailoverHandler,
+);
+
+router.post(
+  '/:id/payout/attempts/:attemptId/transition',
+  requireJwtAuth,
+  requireRoles('admin'),
+  transitionPayoutAttemptHandler,
 );
 
 export default router;

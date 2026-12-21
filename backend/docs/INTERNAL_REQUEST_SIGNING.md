@@ -193,3 +193,145 @@ Currently protected:
 - `POST /api/internal/admin/contract-state-update` — Update contract state
 
 New internal routes should be added under `/api/internal/` prefix to ensure they receive signing middleware protection.
+
+## Webhook Consumer Conformance Kit
+
+Partners integrating with RemitLend webhooks can certify their consumer implementation without receiving real financial events. The kit is executable: it replays signed sample events against a consumer endpoint and asserts the expected acknowledgement for each case.
+
+### Supported States and Input Constraints
+
+A webhook delivery is in exactly one of these states:
+
+| State | Meaning | Consumer acknowledgement |
+| --- | --- | --- |
+| `delivered` | Event accepted and durably recorded | `2xx` within the acknowledgement window |
+| `retryable` | Consumer returned `5xx` or timed out | `5xx`/timeout; sender retries with backoff |
+| `rejected` | Signature invalid, stale timestamp, or malformed payload | `4xx`; sender does not retry |
+| `duplicate` | Event ID already processed (replay) | `2xx`; consumer must be idempotent |
+
+Input constraints:
+
+- `eventId` is a stable, unique identifier; replays reuse the same `eventId`.
+- `timestamp` is Unix seconds and must be within the 300-second freshness window.
+- `amount` fields are exact integer minor units (never floats); consumers must not round.
+- Payloads are signed with the same `METHOD|PATH|BODY|TIMESTAMP` scheme described above.
+
+### Authorization and Consent
+
+- Conformance runs use a dedicated sandbox signing secret, never the production `INTERNAL_SIGNING_SECRET`.
+- Sample events carry no real account, beneficiary, or financial data; identifiers are synthetic.
+- A consumer must reject any event whose signature does not verify against the sandbox secret, and must not apply partial financial side effects on rejection.
+
+### Failure Behavior
+
+- Invalid signature, stale timestamp, or malformed body → reject with `4xx`, no state change, no retry.
+- Transient consumer failure (`5xx`/timeout) → sender retries with exponential backoff; consumer must remain idempotent across retries.
+- Stale or already-processed events → acknowledge `2xx` without re-applying side effects.
+
+### Sample Event Fixtures
+
+Each fixture is a signed sample event plus its expected acknowledgement. Consumers run the kit against their endpoint and must match every expectation.
+
+```json
+{
+  "case": "valid_delivery",
+  "event": {
+    "eventId": "evt_sample_0001",
+    "type": "transfer.settled",
+    "amountMinor": 125000,
+    "currency": "USD",
+    "timestamp": 1724710000
+  },
+  "expectedAck": { "status": 200 }
+}
+```
+
+```json
+{
+  "case": "replay_duplicate",
+  "event": {
+    "eventId": "evt_sample_0001",
+    "type": "transfer.settled",
+    "amountMinor": 125000,
+    "currency": "USD",
+    "timestamp": 1724710000
+  },
+  "expectedAck": { "status": 200, "idempotent": true }
+}
+```
+
+```json
+{
+  "case": "retry_then_succeed",
+  "event": {
+    "eventId": "evt_sample_0002",
+    "type": "transfer.settled",
+    "amountMinor": 50000,
+    "currency": "USD",
+    "timestamp": 1724710000
+  },
+  "attempts": [
+    { "expectedAck": { "status": 503 } },
+    { "expectedAck": { "status": 200 } }
+  ]
+}
+```
+
+```json
+{
+  "case": "invalid_signature",
+  "event": {
+    "eventId": "evt_sample_0003",
+    "type": "transfer.settled",
+    "amountMinor": 1000,
+    "currency": "USD",
+    "timestamp": 1724710000
+  },
+  "tamper": "signature",
+  "expectedAck": { "status": 401, "retry": false }
+}
+```
+
+```json
+{
+  "case": "stale_timestamp",
+  "event": {
+    "eventId": "evt_sample_0004",
+    "type": "transfer.settled",
+    "amountMinor": 1000,
+    "currency": "USD",
+    "timestamp": 1724700000
+  },
+  "expectedAck": { "status": 401, "retry": false }
+}
+```
+
+### Key-Rotation Overlap Scenario
+
+During rotation, the sender signs with the new secret while the consumer still accepts the previous secret. The kit includes an overlap case to certify consumers handle both keys without dropping events:
+
+```json
+{
+  "case": "key_rotation_overlap",
+  "event": {
+    "eventId": "evt_sample_0005",
+    "type": "transfer.settled",
+    "amountMinor": 75000,
+    "currency": "USD",
+    "timestamp": 1724710000
+  },
+  "signingKeys": ["sandbox_previous", "sandbox_current"],
+  "expectedAck": { "status": 200 }
+}
+```
+
+Consumers must accept events signed with either the previous or current sandbox key during the overlap window, and reject events signed with any other key.
+
+### Running the Kit
+
+1. Point the kit at your sandbox consumer endpoint.
+2. Provide the sandbox signing secret (never production).
+3. Run all fixtures; every case must match its `expectedAck`.
+4. Record the run output as certification evidence in your integration PR.
+
+No real financial events are sent; all fixtures use synthetic identifiers and integer minor-unit amounts.

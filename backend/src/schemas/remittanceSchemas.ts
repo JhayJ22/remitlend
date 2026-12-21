@@ -22,6 +22,27 @@ export const createRemittanceSchema = z.object({
       .max(28, 'Memo must be 28 characters or less')
       .optional()
       .describe('Optional transaction memo'),
+    corridorId: z
+      .string()
+      .trim()
+      .min(3)
+      .max(64)
+      .optional()
+      .describe('Versioned cross-border corridor ID'),
+    corridorVersion: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('Expected corridor catalog version'),
+    kycTier: z.enum(['basic', 'standard', 'enhanced']).optional().describe('Caller KYC tier'),
+    fxQuoteId: z.string().uuid().optional().describe('Authorized FX quote ID'),
+    tariffVersion: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('Expected corridor tariff version'),
   }),
 });
 

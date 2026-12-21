@@ -8,7 +8,6 @@ import {
   webhookService,
   WebhookService,
   type WebhookEventType,
-  WebhookService,
 } from '../services/webhookService.js';
 import {
   validateWebhookUrl,

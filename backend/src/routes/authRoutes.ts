@@ -1,7 +1,17 @@
 import { registerTestUser } from '../controllers/authController.js';
 import { Router } from 'express';
 import { asyncHandler } from '../utils/asyncHandler.js';
-import { createKey, rotateKey } from '../controllers/apiKeyController.js';
+import {
+  approveKey,
+  createKey,
+  keyHistory,
+  listKeys,
+  requestKey,
+  resumeKey,
+  revokeKey,
+  rotateKey,
+  suspendKey,
+} from '../controllers/apiKeyController.js';
 import { z } from 'zod';
 import { requestChallenge, login, verify, logout, introspect, refreshAccessToken } from '../controllers/authController.js';
 import {
@@ -10,7 +20,7 @@ import {
   ipLoginRateLimiter,
   verifyRateLimiter,
 } from '../middleware/rateLimiter.js';
-import { requireJwtAuth } from '../middleware/jwtAuth.js';
+import { requireJwtAuth, requireRoles } from '../middleware/jwtAuth.js';
 import { validateBody } from '../middleware/validation.js';
 import { authSecurityMiddleware } from '../middleware/authSecurity.js';
 
@@ -228,7 +238,11 @@ router.post(
   '/api-keys',
   requireJwtAuth,
   validateBody(
-    z.object({ scopes: z.array(z.string().min(1)).min(1), expiresAt: z.string().min(1) }),
+    z.object({
+      audience: z.enum(['api', 'worker', 'webhook']).optional(),
+      scopes: z.array(z.string().min(1)).min(1),
+      expiresAt: z.string().min(1),
+    }),
   ),
   asyncHandler(createKey),
 );
@@ -253,5 +267,45 @@ router.post(
  *         description: Key not found or already revoked
  */
 router.post('/api-keys/:id/rotate', requireJwtAuth, asyncHandler(rotateKey));
+
+const credentialRequestSchema = z.object({
+  audience: z.enum(['api', 'worker', 'webhook']),
+  scopes: z.array(z.string().min(1)).min(1),
+  expiresAt: z.string().min(1),
+  justification: z.string().max(500).optional(),
+});
+
+router.post(
+  '/credentials/requests',
+  requireJwtAuth,
+  validateBody(credentialRequestSchema),
+  asyncHandler(requestKey),
+);
+router.post(
+  '/credentials/requests/:id/approve',
+  requireJwtAuth,
+  requireRoles('admin'),
+  asyncHandler(approveKey),
+);
+router.get('/credentials', requireJwtAuth, asyncHandler(listKeys));
+router.get('/credentials/:id/history', requireJwtAuth, asyncHandler(keyHistory));
+router.post(
+  '/credentials/:id/suspend',
+  requireJwtAuth,
+  validateBody(z.object({})),
+  asyncHandler(suspendKey),
+);
+router.post(
+  '/credentials/:id/resume',
+  requireJwtAuth,
+  validateBody(z.object({})),
+  asyncHandler(resumeKey),
+);
+router.post(
+  '/credentials/:id/revoke',
+  requireJwtAuth,
+  validateBody(z.object({})),
+  asyncHandler(revokeKey),
+);
 
 export default router;

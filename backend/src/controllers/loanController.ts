@@ -4,7 +4,12 @@ import { AppError } from '../errors/AppError.js';
 import { ErrorCode } from '../errors/errorCodes.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { getLoanConfig } from '../config/loanConfig.js';
-import { parseCursorQueryParams, createCursorPaginatedResponse } from '../utils/pagination.js';
+import {
+  parseKeysetParams,
+  buildKeysetClause,
+  encodeCursor,
+  decodeCursor,
+} from '../utils/pagination.js';
 import logger from '../utils/logger.js';
 import {
   LEDGER_CLOSE_SECONDS,
@@ -84,110 +89,143 @@ export const getLoanConfigEndpoint = asyncHandler(async (_req: Request, res: Res
 });
 
 /**
- * Get active loans for a borrower
+ * Get active loans for a borrower — keyset pagination (#744).
  *
- * GET /api/loans/borrower/:borrower
+ * Accepts ?cursor=<opaque> and ?limit=<n>. Legacy ?page=N parameters are
+ * accepted but trigger a Deprecation header; the offset value is silently
+ * ignored and the caller should switch to cursor-based navigation.
+ *
+ * GET /api/v1/loans/borrower/:borrower
  */
 export const getBorrowerLoans = asyncHandler(async (req: Request, res: Response) => {
   const { borrower } = req.params;
-  const { limit, cursor, status, dateRange, amountRange } = parseCursorQueryParams(req);
 
-  // `from` and `to` are validated by the Zod middleware; merge into dateRange
+  // ── Deprecation header for legacy ?page=N callers ───────────────────────
+  if (typeof req.query.page !== 'undefined') {
+    res.set('Deprecation', 'true');
+    res.set('Sunset', process.env.API_LEGACY_SUNSET ?? 'Fri, 31 Jul 2027 00:00:00 GMT');
+    res.set('Link', '</api/v1/loans/borrower/:borrower>; rel="successor-version"; title="Cursor pagination"');
+  }
+
+  // ── Keyset pagination params ─────────────────────────────────────────────
+  const snapshotSeqRaw = typeof req.query.snapshot_seq === 'string' ? req.query.snapshot_seq : null;
+  const cursorRaw = typeof req.query.cursor === 'string' ? req.query.cursor : null;
+  const limitRaw = typeof req.query.limit === 'string' ? req.query.limit : null;
+  const { snapshotSeq: parsedSnapshotSeq, cursor: parsedCursor, limit } =
+    parseKeysetParams(snapshotSeqRaw, cursorRaw, limitRaw);
+
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status : null;
   const fromParam = typeof req.query.from === 'string' ? new Date(req.query.from) : null;
   const toParam = typeof req.query.to === 'string' ? new Date(req.query.to) : null;
-  const effectiveDateRange =
-    fromParam !== null || toParam !== null
-      ? {
-          start: fromParam ?? new Date(0),
-          end: toParam ?? new Date(),
-        }
-      : dateRange;
+
+  const decodedCursor = parsedCursor ? decodeCursor(parsedCursor) : null;
+
+  // Pin snapshot seq on first page
+  let actualSnapshotSeq = parsedSnapshotSeq;
+  if (actualSnapshotSeq === BigInt(0)) {
+    const maxSeqResult = await query(
+      `SELECT COALESCE(MAX(ce.seq), 0) AS max_seq
+         FROM contract_events ce
+        WHERE ce.address = $1 AND ce.loan_id IS NOT NULL`,
+      [borrower],
+    );
+    actualSnapshotSeq = BigInt(maxSeqResult.rows[0]?.max_seq ?? 0);
+  }
 
   const currentLedger = await getLatestLedger();
 
+  // ── Parameter assembly (placeholder order follows textual SQL order) ──────
+  // 1) borrower (loan_summaries WHERE address = ...)
+  // 2) snapshot + keyset seek params (ce_max WHERE ...)
+  // 3) current ledger (referenced twice: accrued interest + status CASE)
+  // 4) outer filters (status / from / to)
+  // 5) LIMIT
+  const params: unknown[] = [borrower];
+  params.push(...keysetParams);
+
+  const ledgerParam = `$${params.length + 1}`;
+  params.push(currentLedger);
+
+  let extraWhere = '';
+  if (statusFilter && statusFilter !== 'all') {
+    params.push(statusFilter);
+    extraWhere += ` AND loan_final.status = $${params.length}`;
+  }
+  if (fromParam) {
+    params.push(fromParam.toISOString());
+    extraWhere += ` AND loan_final.approved_at >= $${params.length}`;
+  }
+  if (toParam) {
+    params.push(toParam.toISOString());
+    extraWhere += ` AND loan_final.approved_at <= $${params.length}`;
+  }
+
+  const limitParam = `$${params.length + 1}`;
+  params.push(limit + 1);
+
   const loansQuery = `
-      WITH loan_summaries AS (
-        SELECT
-          loan_id,
-          address,
-          MAX(CASE WHEN event_type = 'LoanRequested' THEN amount END)::numeric as principal,
-          MAX(CASE WHEN event_type = 'LoanApproved' THEN ledger_closed_at END) as approved_at,
-          MAX(CASE WHEN event_type = 'LoanApproved' THEN ledger END) as approved_ledger,
-          MAX(CASE WHEN event_type = 'LoanApproved' THEN interest_rate_bps END) as rate_bps,
-          MAX(CASE WHEN event_type = 'LoanApproved' THEN term_ledgers END) as term_ledgers,
-          SUM(CASE WHEN event_type = 'LoanRepaid' THEN amount::numeric ELSE 0 END) as total_repaid,
-          MAX(CASE WHEN event_type = 'LoanDefaulted' THEN 1 ELSE 0 END) as is_defaulted,
-          (
-            ARRAY_AGG(
-              event_type
-              ORDER BY COALESCE(ledger, 0) DESC, ledger_closed_at DESC, id DESC
-            )
-          )[1] as latest_event_type
-        FROM contract_events
-        WHERE address = $1 AND loan_id IS NOT NULL
-        GROUP BY loan_id, address
-      ),
-      loan_calculations AS (
-        SELECT
-          *,
-          COALESCE(rate_bps, ${DEFAULT_INTEREST_RATE_BPS}) as effective_rate_bps,
-          COALESCE(term_ledgers, ${DEFAULT_TERM_LEDGERS}) as effective_term_ledgers,
-          COALESCE(approved_ledger, 0) as effective_approved_ledger
-        FROM loan_summaries
-      ),
-      loan_fin AS (
-        SELECT
-          *,
-          (principal * effective_rate_bps * GREATEST(0, $2 - effective_approved_ledger)) / (10000 * effective_term_ledgers) as accrued_interest
-        FROM loan_calculations
-      ),
-      loan_final AS (
-        SELECT
-          *,
-          (principal + accrued_interest - total_repaid) as total_owed,
-          CASE 
-            WHEN approved_at IS NOT NULL THEN (approved_at + (effective_term_ledgers * ${LEDGER_CLOSE_SECONDS} || ' seconds')::interval)
-            ELSE NOW()
-          END as next_payment_deadline,
-          CASE 
-            WHEN approved_ledger IS NULL OR approved_ledger = 0 OR $2 < approved_ledger THEN 'pending_indexing'
-            WHEN is_defaulted = 1 THEN 'defaulted'
-            WHEN (principal + accrued_interest - total_repaid) > 0.01 THEN 'active'
-            ELSE 'repaid'
-          END as status
-        FROM loan_fin
-      )
-      SELECT *, COUNT(*) OVER() as full_count
-      FROM loan_final
-      WHERE ($3::text IS NULL OR status = $3)
-        AND ($4::numeric IS NULL OR principal >= $4)
-        AND ($5::numeric IS NULL OR principal <= $5)
-        AND ($6::timestamp IS NULL OR approved_at >= $6)
-        AND ($7::timestamp IS NULL OR approved_at <= $7)
-        AND ($8::int IS NULL OR loan_id > $8)
-      ORDER BY loan_id ASC
-      LIMIT $9
-    `;
+    WITH loan_summaries AS (
+      SELECT
+        ce.loan_id,
+        ce.address,
+        MAX(CASE WHEN ce.event_type = 'LoanRequested' THEN ce.amount END)::numeric    AS principal,
+        MAX(CASE WHEN ce.event_type = 'LoanApproved'  THEN ce.ledger_closed_at END)   AS approved_at,
+        MAX(CASE WHEN ce.event_type = 'LoanApproved'  THEN ce.ledger END)             AS approved_ledger,
+        MAX(CASE WHEN ce.event_type = 'LoanApproved'  THEN ce.interest_rate_bps END)  AS rate_bps,
+        MAX(CASE WHEN ce.event_type = 'LoanApproved'  THEN ce.term_ledgers END)        AS term_ledgers,
+        SUM(CASE WHEN ce.event_type = 'LoanRepaid'    THEN ce.amount::numeric ELSE 0 END) AS total_repaid,
+        MAX(CASE WHEN ce.event_type = 'LoanDefaulted' THEN 1 ELSE 0 END)              AS is_defaulted,
+        (ARRAY_AGG(ce.event_type ORDER BY COALESCE(ce.ledger,0) DESC, ce.ledger_closed_at DESC, ce.id DESC))[1]
+                                                                                          AS latest_event_type,
+        MAX(ce.created_at)  AS created_at,
+        MAX(ce.seq)         AS seq
+      FROM contract_events ce
+      WHERE ce.address = $1 AND ce.loan_id IS NOT NULL
+      GROUP BY ce.loan_id, ce.address
+    ),
+    ce_max AS (
+      SELECT * FROM loan_summaries WHERE ${keysetWhere}
+    ),
+    loan_calculations AS (
+      SELECT *,
+        COALESCE(rate_bps,     ${DEFAULT_INTEREST_RATE_BPS}) AS effective_rate_bps,
+        COALESCE(term_ledgers, ${DEFAULT_TERM_LEDGERS})      AS effective_term_ledgers,
+        COALESCE(approved_ledger, 0)                         AS effective_approved_ledger
+      FROM ce_max
+    ),
+    loan_fin AS (
+      SELECT *,
+        (principal * effective_rate_bps * GREATEST(0, ${ledgerParam} - effective_approved_ledger))
+            / (10000 * effective_term_ledgers) AS accrued_interest
+      FROM loan_calculations
+    ),
+    loan_final AS (
+      SELECT *,
+        (principal + accrued_interest - total_repaid) AS total_owed,
+        CASE WHEN approved_at IS NOT NULL
+             THEN (approved_at + (effective_term_ledgers * ${LEDGER_CLOSE_SECONDS} || ' seconds')::interval)
+             ELSE NOW()
+        END AS next_payment_deadline,
+        CASE
+          WHEN approved_ledger IS NULL OR approved_ledger = 0 OR ${ledgerParam} < approved_ledger
+            THEN 'pending_indexing'
+          WHEN is_defaulted = 1 THEN 'defaulted'
+          WHEN (principal + accrued_interest - total_repaid) > 0.01 THEN 'active'
+          ELSE 'repaid'
+        END AS status
+      FROM loan_fin
+    )
+    SELECT *
+    FROM loan_final
+    WHERE 1=1${extraWhere}
+    ORDER BY created_at DESC, seq DESC
+    LIMIT ${limitParam}
+  `;
 
-  const cursorValue = cursor ? Number.parseInt(cursor, 10) : null;
-  const queryParams = [
-    borrower,
-    currentLedger,
-    status && status !== 'all' ? status : null,
-    amountRange?.min ?? null,
-    amountRange?.max ?? null,
-    effectiveDateRange?.start ?? null,
-    effectiveDateRange?.end ?? null,
-    cursorValue,
-    limit + 1,
-  ];
-
-  const result = await query(loansQuery, queryParams);
-
-  const totalCount = result.rows.length > 0 ? Number.parseInt(result.rows[0].full_count, 10) : 0;
-
-  const hasNext = result.rows.length > limit;
-  const trimmedRows = hasNext ? result.rows.slice(0, limit) : result.rows;
+  const result = await query(loansQuery, params);
+  const rows = result.rows;
+  const hasNext = rows.length > limit;
+  const trimmedRows = hasNext ? rows.slice(0, limit) : rows;
 
   const loans: BorrowerLoan[] = trimmedRows.map((row: Record<string, unknown>) => {
     const isPending = row.status === 'pending_indexing';
@@ -209,24 +247,26 @@ export const getBorrowerLoans = asyncHandler(async (req: Request, res: Response)
     };
   });
 
-  const lastLoan = loans.length > 0 ? loans[loans.length - 1] : undefined;
-  const nextCursor = hasNext && lastLoan ? String(lastLoan.loanId) : null;
+  let nextCursor: string | null = null;
+  if (hasNext && trimmedRows.length > 0) {
+    const last = trimmedRows[trimmedRows.length - 1];
+    nextCursor = encodeCursor(
+      new Date(last.created_at),
+      BigInt(last.seq),
+    );
+  }
 
-  res.json(
-    createCursorPaginatedResponse(
-      {
-        borrower,
-        loans,
-      },
-      totalCount,
-      limit,
-      loans.length,
+  res.json({
+    success: true,
+    data: { borrower, loans },
+    pageInfo: {
+      hasNext,
       nextCursor,
-      Boolean(cursor),
-    ),
-  );
+      snapshotSeq: actualSnapshotSeq.toString(),
+      limit,
+    },
+  });
 });
-
 /**
  * Get detailed loan history and current stats
  *

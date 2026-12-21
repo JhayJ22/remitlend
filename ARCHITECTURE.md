@@ -1,171 +1,215 @@
 # Architecture
 
-This document describes the high-level architecture of the project and the
-contracts that connect its boundaries. It is the authoritative reference for
-cross-cutting design decisions.
+## Transactional Outbox for Domain-Event Delivery
 
-## Overview
+Domain mutations that must emit events persist an outbox record in the **same database transaction** as the mutation. The mutation and the outbox insert therefore commit or roll back together; no event is announced for state that later rolls back, and no committed state is left without a durable event record.
 
-The system is composed of a frontend application, a backend API, and shared
-contracts. The frontend renders core account journeys (balances, transaction
-details, transfers) against authoritative backend data. Money is always carried
-as exact integer minor units; the frontend never performs floating-point money
-math.
+### Record shape
 
-## Frontend
+Each outbox record carries:
 
-### Core account journeys
+- `event_id` — a stable, unique identifier generated at insert time. It is reused across every delivery attempt so consumers can deduplicate safely.
+- `event_type` — the domain event name.
+- `payload` — the serialized event body, with sensitive fields excluded or redacted before persistence.
+- `payload_version` — the schema version of the payload, recorded alongside the event so consumers can evolve independently.
+- `status` — `pending`, `delivered`, or `dead_letter`.
+- `attempts` — delivery attempt count.
+- `created_at`, `delivered_at`, `last_error` — operational metadata.
 
-Core journeys are:
+### Dispatch
 
-- Account overview and balances
-- Transaction list and transaction details
-- Transfer review and confirmation
+A background dispatcher polls pending records and delivers them asynchronously through the existing event/webhook paths. It reuses the existing retry policy, webhook signature scheme, and dead-letter conventions rather than introducing a parallel delivery system.
 
-These journeys must remain usable on constrained connections. Optional,
-nonessential content may be deferred, but transaction details, security and
-authorization checks, and stale-data warnings are never removed.
+Delivery is **at-least-once**: a crash after commit but before publish, or a duplicate dispatch, results in a redelivery with the same `event_id`. Consumers must treat `event_id` as an idempotency key.
 
-### Low-bandwidth rendering
+### Failure handling
 
-The frontend exposes a supported connection state model for core journeys:
+- Transient provider failures are retried with the existing backoff policy up to the configured retry limit.
+- Once the retry limit is reached, the record transitions to the terminal `dead_letter` state and is surfaced to operators.
+- Delivered and dead-lettered records are retained according to the configured retention window, then pruned.
 
-| State        | Meaning                                                        |
-| ------------ | -------------------------------------------------------------- |
-| `normal`     | Full rendering; all assets and optional content are loaded.    |
-| `constrained`| Reduced assets; optional content is deferred or lazy-loaded.    |
-| `offline`    | No network; cached data is shown with an explicit stale warning.|
+### Operator visibility and recovery
 
-Detection uses the browser's `navigator.connection` hints (effective type,
-save-data) where available, falling back to `normal` when unsupported. The
-state is advisory: it changes what is rendered, never what is authorized.
+Operators can inspect pending, dead-lettered, and recently delivered outbox records, including attempt counts and last errors. Recovery steps:
 
-#### Rendering rules
+1. **Crash after commit / before publish** — the record remains `pending`; the dispatcher picks it up on restart and delivers it with the original `event_id`.
+2. **Duplicate delivery** — consumers deduplicate on `event_id`.
+3. **Transient provider failure** — retried automatically until the retry limit.
+4. **Permanent provider failure** — record moves to `dead_letter`; operators inspect `last_error`, fix the downstream issue, and requeue the record for redelivery with the same `event_id`.
+5. **Database rollback** — the outbox insert rolls back with the mutation, so no event is dispatched.
 
-- **Always rendered** in every state: transaction details (amount in exact
-  minor units, currency, counterparty, timestamp, status), security and
-  authorization checks, and explicit stale-data warnings when data may be
-  outdated.
-- **Deferred when `constrained` or `offline`**: decorative images, secondary
-  widgets, and noncritical supplementary data. Deferred content must not block
-  the core journey.
-- **`offline`**: only cached data is shown, and it is always accompanied by a
-  user-visible stale-data warning. Actions that require authoritative state
-  (e.g. submitting a transfer) are disabled and rejected client-side.
+### Metrics
 
-#### Failure behavior
+Operational metrics to monitor:
 
-- Invalid or stale actions are rejected before any request is sent, so no
-  partial financial side effects occur.
-- When a request fails due to connectivity, the UI surfaces the failure and
-  keeps the last known data visible with a stale warning; it does not silently
-  retry financial mutations.
-- Authorization and consent requirements are unchanged by connection state;
-  constrained rendering never bypasses security checks.
+- Outbox backlog size (pending records) and age of oldest pending record.
+- Delivery attempt rate, success rate, and retry rate.
+- Dead-letter count and rate.
+- Dispatcher lag and last successful dispatch timestamp.
+## Borrowers: Hardship Request Workflow (#675)
 
-## Backend API
-
-- Money is represented as integer minor units with an explicit currency code.
-- Mutating endpoints are idempotent via client-supplied idempotency keys.
-- Stale or invalid mutations are rejected with a typed error and produce no
-  partial financial side effects.
-
-## Compatibility and migration
-
-Low-bandwidth rendering is a frontend-only concern and introduces no public
-API, event, or persistence schema changes. No migration is required. Clients
-that do not support connection hints simply operate in `normal` state.
-
-## Validation
-
-Focused automated coverage exercises the successful path plus boundary,
-retry/idempotency, access-control, and dependency-failure cases for the core
-journeys, including constrained and offline rendering states.
-contracts that govern cross-cutting capabilities. It is the authoritative
-reference for state machines, authorization rules, and audit requirements.
-
-## Analytics: Governed Data-Access Request Workflow
-
-Sensitive analytical datasets are accessed only through a governed request
-workflow. The workflow is auditable end to end: every state transition is
-recorded with actor, timestamp, reason, and dataset scope, and expired grants
-are removed automatically.
+### Purpose
+Allow a borrower to request hardship assistance, attach a reason and supporting information, track review states, and communicate clearly that a request does **not** modify contractual obligations until it is approved.
 
 ### Supported states
+Hardship requests move through an explicit, auditable state machine:
 
-| State       | Meaning                                                        |
-| ----------- | -------------------------------------------------------------- |
-| `requested` | Requester submitted a purpose, dataset scope, and expiry.       |
-| `approved`  | A designated approver accepted the request.                    |
-| `granted`   | Access was provisioned by the grantor/system.                   |
-| `denied`    | An approver rejected the request.                               |
-| `revoked`   | A previously granted access was withdrawn.                      |
-| `expired`   | A granted access passed its expiry and was removed.             |
+| State | Meaning | Allowed transitions |
+| --- | --- | --- |
+| `draft` | Borrower is composing the request; not yet submitted. | `submitted`, `cancelled` |
+| `submitted` | Borrower has submitted the request for review. | `under_review`, `cancelled` |
+| `under_review` | Reviewer is evaluating the request. | `approved`, `rejected`, `cancelled` |
+| `approved` | Request approved; linked loan state may be updated. | `closed` |
+| `rejected` | Request denied; no loan state change. | `closed` |
+| `cancelled` | Borrower withdrew the request before a decision. | `closed` |
+| `closed` | Terminal state; no further transitions. | — |
 
-Allowed transitions:
-
-- `requested -> approved | denied`
-- `approved -> granted`
-- `granted -> revoked | expired`
-
-Any other transition (including re-approving a `denied` request, granting an
-unapproved request, or acting on an `expired`/`revoked` grant) is rejected as
-invalid or stale. Rejections are atomic: no partial grant, revocation, or
-financial side effect is applied.
+Invalid or stale transitions (e.g. acting on a request already in a terminal state, or a reviewer acting on a request that is not `under_review`) are rejected with a conflict error and produce **no** partial financial or loan-state side effects.
 
 ### Input constraints
-
-A request is valid only when all of the following hold:
-
-- **Stated purpose** is present and non-empty.
-- **Dataset scope** is a minimal, explicit selection (no wildcard/all-datasets
-  grants).
-- **Expiry** is bounded: it must be in the future and within the configured
-  maximum grant window.
-- **Approver** is designated and is distinct from the requester.
-
-Invalid input is rejected at submission time with a validation error; nothing
-is persisted.
+- `reason`: required, non-empty, bounded length (e.g. 1–2000 chars).
+- `supporting_information`: optional attachments/metadata; validated for type and size before persistence.
+- Financial amounts (if any) are represented in **exact integer minor units**; no floating point.
+- Requests are scoped to a single loan and borrower; mismatched loan/borrower references are rejected.
 
 ### Authorization and consent
+- Only the owning borrower may create, submit, or cancel their own hardship request.
+- Only authorized reviewers may move a request to `under_review`, `approved`, or `rejected`.
+- Submitting a request records explicit borrower consent/acknowledgement that the request does not alter contractual obligations until approved.
+- Access-control failures return authorization errors without mutating state.
 
-- Only authorized approvers may move a request to `approved` or `denied`.
-- Only the grantor or the system may move `approved -> granted`.
-- A requester cannot approve or grant their own request (no self-approval).
-- Revocation requires an authorized actor and a recorded reason.
+### Failure behavior and idempotency
+- All state transitions are validated against the current persisted state; stale actions are rejected.
+- Transitions are idempotent on retry where a client supplies an idempotency key; duplicate submissions do not create duplicate requests or side effects.
+- Dependency failures (e.g. persistence or downstream loan-state update) roll back atomically so no partial financial side effects occur.
 
-### Audit log
+### Consistency and compatibility
+- API, event, persistence, and UI representations share the same state enum and field names.
+- The loan state is only updated on the `approved` transition; until then the UI and API explicitly state that contractual obligations are unchanged.
+- Any stored schema additions (new hardship request records/fields) are additive and backward compatible; existing loan records are unaffected until approval. Migration implications are documented alongside the schema change.
 
-Every `granted`, `revoked`, and `expired` transition appends an immutable audit
-record containing:
+### Testing
+Focused automated coverage includes:
+- Successful end-to-end path (`draft` → `submitted` → `under_review` → `approved`).
+- Boundary cases (empty/oversized reason, invalid attachments, mismatched loan/borrower).
+- Retry/idempotency (duplicate submit with same idempotency key).
+- Access-control (non-owner borrower, unauthorized reviewer).
+- Dependency-failure (persistence/downstream failure rolls back with no partial side effects).
 
-- actor (requester, approver, grantor, or `system` for expiry)
-- timestamp
-- reason
-- dataset scope
-- resulting state
+---
 
-Audit records are append-only and are the source of truth for access history.
+## Interest Rate Snapshot Semantics (#741)
 
-### Expiry
+### Problem
 
-A scheduled job (or equivalent system actor) transitions `granted` requests
-whose expiry has passed to `expired`, removes the underlying permission, and
-writes an audit record with actor `system`. Expiry is idempotent: re-running the
-job on an already-expired grant is a no-op.
+Before this change, `loan_manager` read the pool's current interest rate at **repayment time**, not at origination. A governance rate change could therefore retroactively increase what a borrower owed on a loan that had already been approved and disbursed — a protocol-integrity violation that created unpredictable costs for borrowers.
 
-### Compatibility and migration
+### Design: rate frozen at approval
 
-This workflow introduces new persisted records (requests and audit entries).
-Existing access grants are treated as legacy and are not retroactively
-re-validated; they are migrated to `granted` records with a recorded migration
-reason and their existing expiry. Public API representations expose the state
-enum above; adding new states is a backward-compatible change, while removing
-or renaming states requires a versioned migration.
+The `Loan` struct (storage schema v3) carries a `fixed_rate_bps: u32` field that is set exactly once: inside `approve_loan`, immediately before the loan's status is changed to `Approved`.
 
-### Validation
+```
+request_loan  →  Loan { fixed_rate_bps: 0,  interest_rate_bps: <computed> }
+approve_loan  →  Loan { fixed_rate_bps: <computed>, interest_rate_bps: <same> }
+```
 
-Focused automated coverage should exercise the successful path plus boundary
-cases (expiry bounds, empty purpose, wildcard scope), retry/idempotency (expiry
-job re-runs), access control (self-approval, unauthorized approver), and
-dependency failure (audit write failure rolls back the transition).
+`accrue_interest` uses `fixed_rate_bps` when it is non-zero (all loans approved after the upgrade), and falls back to `interest_rate_bps` for legacy loans whose `fixed_rate_bps` was set to `0` by the lazy migration.
+
+### Non-retroactivity guarantee
+
+A subsequent `propose_risk_change` / `execute_risk_change` on `InterestRateBps` (or a rate-oracle update) changes the **global configuration** only. Any loan with `fixed_rate_bps > 0` continues to accrue at its frozen rate for its entire lifetime. Only loans **requested after** the new rate takes effect see the updated value.
+
+```
+t=0  rate = 12%,  loan A approved  → fixed_rate_bps = 1200
+t=1  governance changes rate to 20%
+t=2  loan B approved               → fixed_rate_bps = 2000
+     loan A still accrues at 1200  (non-retroactive)
+     loan B accrues at 2000
+```
+
+### Storage migration
+
+The lazy migration helper (`migration.rs`) handles three storage layouts:
+
+| Schema | Struct | Key fields added | Migration path |
+|--------|--------|-----------------|----------------|
+| v1 | `LoanV1` | — (baseline) | v1 → v2 → v3 |
+| v2 | `LoanV2` | `extension_count`, `term_ledgers` | v2 → v3 |
+| v3 | `Loan`   | `fixed_rate_bps` | current |
+
+v2 loans migrate to v3 with `fixed_rate_bps = 0`. Their `accrue_interest` falls back to `interest_rate_bps` (the same value already on the struct), so accrual semantics are **unchanged** for pre-upgrade loans. No re-approval or manual intervention is required.
+
+### Backend amortization previews
+
+`loanAmortizationService.ts` exposes `resolveEffectiveRateBps(loan)` which returns `fixedRateBps` when non-zero, otherwise `interestRateBps`. All amortization schedule previews must call this helper rather than querying the live pool configuration, so the preview matches the on-chain accrual.
+
+### Timelock unchanged
+
+The existing `propose_risk_change` / `execute_risk_change` timelock (≈ 1 day) on `loan_manager` still governs when a rate change takes effect for **new** originations. The snapshot mechanism enforces non-retroactivity for existing loans independently of the timelock.
+
+### Testing
+
+- `test_rate_change_does_not_affect_existing_loans` (loan_manager/src/test.rs): integration test verifying that interest accrued after a governance rate change equals what the frozen rate predicts, not the new rate.
+- `test_fixed_rate_bps_set_at_approval_and_persists_through_repayment`: verifies `fixed_rate_bps == 0` before approval and equals `interest_rate_bps` after.
+- Existing migration test extended to assert `fixed_rate_bps == 0` for v1-originated loans.
+
+---
+
+## Pool Utilization Ceiling (#740)
+
+### Problem
+
+The lending pool had no on-chain enforcement of a maximum utilization ratio. A loan approval could deploy 100% of deposited liquidity, leaving lenders unable to withdraw until repayments arrived — with no prior warning.
+
+### Design: configurable ceiling at 90% BPS default
+
+`lending_pool` stores `DataKey::MaxUtilizationBps(token)` (default 9 000 = 90%). Before every loan disbursement, `loan_manager::approve_loan` calls `pool.is_utilization_ok(token, loan_amount)` — a cross-contract bool check that returns `false` when the new loan would push
+
+```
+(total_outstanding + loan_amount) * 10_000 / total_deposits > max_utilization_bps
+```
+
+If the check fails, `approve_loan` returns `LoanError::UtilizationExceeded` with no state change.
+
+### Changing the ceiling
+
+`set_max_utilization_bps` requires admin auth and accepts values in `1..=10_000`. Values above 10 000 (100%) are rejected. Changes intended for production should go through the `propose_risk_change` / `execute_risk_change` timelock in `loan_manager` before the setter is called.
+
+### Observability
+
+`get_utilization(token) -> u32` returns the current utilization in BPS. The backend `GET /api/v1/pool/stats` response includes `utilizationBps: number`. The lender dashboard renders a visual progress bar (`UtilizationBar`) with an accessible `aria-label` and turns red above 90%.
+
+### Fuzz invariant
+
+The fuzz target (`fuzz/fuzz_targets/lending_pool_fuzz.rs`) asserts `INV-RT-4`: after every operation, `get_utilization(token) <= 9_000` (the default ceiling). In fuzz scenarios there are no active loans, so utilization is always 0; the invariant is included as a structural safety net for future fuzz extensions.
+
+---
+
+## Per-Route Request Deadlines (#743)
+
+See `backend/docs/DEPLOYMENT.md` for the full operator reference. The key design points:
+
+- A single global timeout is replaced by an ordered table in `src/middleware/deadlineConfig.ts` mapping `(pathPrefix, method) → deadlineMs`.
+- Fast reads (GET) get 5 s; heavy admin ops get up to 120 s; the global `REQUEST_DEADLINE_MS` env var is the fallback for unmatched routes.
+- A test asserts that every route family in `app.ts` has an explicit entry, preventing silent gaps when new routes are added.
+- A labeled Prometheus histogram `http_request_deadline_ms{route_family, method}` records the applied deadline for SLA alerting.
+
+---
+
+## Privacy-Preserving Financial Journey Funnel (#738)
+
+`frontend/src/telemetry/financialJourneyTelemetry.ts` instruments the deposit, withdraw, borrow, and repay funnels without handling PII.
+
+**Privacy guarantees:**
+
+| Concern | Mechanism |
+|---------|-----------|
+| Consent | Nothing buffered or sent until `setConsent(true)`; buffer cleared on revocation |
+| Wallet addresses | Session boundary uses `crypto.randomUUID()` nonce, never any user identifier |
+| Exact amounts | `classifyAmountTier()` buckets into `<100 / 100–999 / 1k–9999 / 10k+` |
+| Free-text | `sanitizeFunnelProperties()` allow-list drops all keys not in `{amountTier, errorCategory, stepIndex, isRetry}` |
+| Cross-session linkage | Nonce discarded on `endSession()` and on consent revocation |
+
+Events are delivered via the existing `UserJourneyTelemetry` transport, so no new backend surface is required. The backend receives only structured `JourneyEvent` objects with allow-listed property types.
+
+**Retention:** funnel events carry no user identifier. The backend analytics export service (`analyticsExportService.ts`) already applies daily pseudonymization to any subject references, so any funnel events that propagate to the reporting layer are covered by the existing redaction policy.
