@@ -327,6 +327,13 @@ JSDoc in `userRoutes.ts` documents them). No frontend build changes.
 
 ---
 
+## Related: Journal Ledger (#957)
+
+Consent records are not financial postings. The balanced, append-only journal
+introduced for issue #957 is documented separately in `docs/DATABASE.md` and the
+money/data-lineage documentation. This consent ledger remains the source of truth
+for processing grants and revocations only; it does not carry balances, custody,
+or transfer authority.
 ## Ledger reconciliation report (Issue #962)
 
 Operators need a deterministic, read-only way to compare financial journal

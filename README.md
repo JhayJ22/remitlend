@@ -218,6 +218,8 @@ Both endpoints are gated to non-production environments (`NODE_ENV !== "producti
 <!-- handsoff-issue-833 -->
 - #833: frontend: add assisted application mode with save-and-resume checkpoints
 
+<!-- handsoff-issue-958 -->
+- #958: ledger: make posting rules versioned and effective-dated
 <!-- handsoff-issue-969 -->
 - #969: wallet: invalidate signing intents when account or network changes
 <!-- handsoff-issue-716 -->
