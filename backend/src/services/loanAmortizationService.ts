@@ -31,9 +31,30 @@ const addDays = (date: Date, days: number): Date => {
 };
 
 /**
+ * Resolve the effective interest rate for a loan record (#741).
+ *
+ * Returns `fixed_rate_bps` when it is non-zero (approved after the rate-snapshot
+ * upgrade), otherwise falls back to `interest_rate_bps` (legacy / pre-upgrade
+ * approved loans). Callers must NOT query the live pool config — the rate is
+ * always read from the loan record so governance changes are non-retroactive.
+ */
+export function resolveEffectiveRateBps(loan: {
+  fixedRateBps?: number;
+  interestRateBps: number;
+}): number {
+  if (loan.fixedRateBps && loan.fixedRateBps > 0) {
+    return loan.fixedRateBps;
+  }
+  return loan.interestRateBps;
+}
+
+/**
  * Build an amortization schedule for a loan given its principal, interest rate
  * (basis points) and term (ledgers). Pure function extracted from
  * loanController into this service (issue #41).
+ *
+ * IMPORTANT (#741): pass the rate from the loan record via `resolveEffectiveRateBps`,
+ * never from the current pool configuration. Rate changes are non-retroactive.
  */
 export const buildAmortizationSchedule = (
   principal: number,

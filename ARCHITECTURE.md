@@ -49,3 +49,121 @@ Focused automated coverage includes:
 - Retry/idempotency (duplicate submit with same idempotency key).
 - Access-control (non-owner borrower, unauthorized reviewer).
 - Dependency-failure (persistence/downstream failure rolls back with no partial side effects).
+
+---
+
+## Interest Rate Snapshot Semantics (#741)
+
+### Problem
+
+Before this change, `loan_manager` read the pool's current interest rate at **repayment time**, not at origination. A governance rate change could therefore retroactively increase what a borrower owed on a loan that had already been approved and disbursed — a protocol-integrity violation that created unpredictable costs for borrowers.
+
+### Design: rate frozen at approval
+
+The `Loan` struct (storage schema v3) carries a `fixed_rate_bps: u32` field that is set exactly once: inside `approve_loan`, immediately before the loan's status is changed to `Approved`.
+
+```
+request_loan  →  Loan { fixed_rate_bps: 0,  interest_rate_bps: <computed> }
+approve_loan  →  Loan { fixed_rate_bps: <computed>, interest_rate_bps: <same> }
+```
+
+`accrue_interest` uses `fixed_rate_bps` when it is non-zero (all loans approved after the upgrade), and falls back to `interest_rate_bps` for legacy loans whose `fixed_rate_bps` was set to `0` by the lazy migration.
+
+### Non-retroactivity guarantee
+
+A subsequent `propose_risk_change` / `execute_risk_change` on `InterestRateBps` (or a rate-oracle update) changes the **global configuration** only. Any loan with `fixed_rate_bps > 0` continues to accrue at its frozen rate for its entire lifetime. Only loans **requested after** the new rate takes effect see the updated value.
+
+```
+t=0  rate = 12%,  loan A approved  → fixed_rate_bps = 1200
+t=1  governance changes rate to 20%
+t=2  loan B approved               → fixed_rate_bps = 2000
+     loan A still accrues at 1200  (non-retroactive)
+     loan B accrues at 2000
+```
+
+### Storage migration
+
+The lazy migration helper (`migration.rs`) handles three storage layouts:
+
+| Schema | Struct | Key fields added | Migration path |
+|--------|--------|-----------------|----------------|
+| v1 | `LoanV1` | — (baseline) | v1 → v2 → v3 |
+| v2 | `LoanV2` | `extension_count`, `term_ledgers` | v2 → v3 |
+| v3 | `Loan`   | `fixed_rate_bps` | current |
+
+v2 loans migrate to v3 with `fixed_rate_bps = 0`. Their `accrue_interest` falls back to `interest_rate_bps` (the same value already on the struct), so accrual semantics are **unchanged** for pre-upgrade loans. No re-approval or manual intervention is required.
+
+### Backend amortization previews
+
+`loanAmortizationService.ts` exposes `resolveEffectiveRateBps(loan)` which returns `fixedRateBps` when non-zero, otherwise `interestRateBps`. All amortization schedule previews must call this helper rather than querying the live pool configuration, so the preview matches the on-chain accrual.
+
+### Timelock unchanged
+
+The existing `propose_risk_change` / `execute_risk_change` timelock (≈ 1 day) on `loan_manager` still governs when a rate change takes effect for **new** originations. The snapshot mechanism enforces non-retroactivity for existing loans independently of the timelock.
+
+### Testing
+
+- `test_rate_change_does_not_affect_existing_loans` (loan_manager/src/test.rs): integration test verifying that interest accrued after a governance rate change equals what the frozen rate predicts, not the new rate.
+- `test_fixed_rate_bps_set_at_approval_and_persists_through_repayment`: verifies `fixed_rate_bps == 0` before approval and equals `interest_rate_bps` after.
+- Existing migration test extended to assert `fixed_rate_bps == 0` for v1-originated loans.
+
+---
+
+## Pool Utilization Ceiling (#740)
+
+### Problem
+
+The lending pool had no on-chain enforcement of a maximum utilization ratio. A loan approval could deploy 100% of deposited liquidity, leaving lenders unable to withdraw until repayments arrived — with no prior warning.
+
+### Design: configurable ceiling at 90% BPS default
+
+`lending_pool` stores `DataKey::MaxUtilizationBps(token)` (default 9 000 = 90%). Before every loan disbursement, `loan_manager::approve_loan` calls `pool.is_utilization_ok(token, loan_amount)` — a cross-contract bool check that returns `false` when the new loan would push
+
+```
+(total_outstanding + loan_amount) * 10_000 / total_deposits > max_utilization_bps
+```
+
+If the check fails, `approve_loan` returns `LoanError::UtilizationExceeded` with no state change.
+
+### Changing the ceiling
+
+`set_max_utilization_bps` requires admin auth and accepts values in `1..=10_000`. Values above 10 000 (100%) are rejected. Changes intended for production should go through the `propose_risk_change` / `execute_risk_change` timelock in `loan_manager` before the setter is called.
+
+### Observability
+
+`get_utilization(token) -> u32` returns the current utilization in BPS. The backend `GET /api/v1/pool/stats` response includes `utilizationBps: number`. The lender dashboard renders a visual progress bar (`UtilizationBar`) with an accessible `aria-label` and turns red above 90%.
+
+### Fuzz invariant
+
+The fuzz target (`fuzz/fuzz_targets/lending_pool_fuzz.rs`) asserts `INV-RT-4`: after every operation, `get_utilization(token) <= 9_000` (the default ceiling). In fuzz scenarios there are no active loans, so utilization is always 0; the invariant is included as a structural safety net for future fuzz extensions.
+
+---
+
+## Per-Route Request Deadlines (#743)
+
+See `backend/docs/DEPLOYMENT.md` for the full operator reference. The key design points:
+
+- A single global timeout is replaced by an ordered table in `src/middleware/deadlineConfig.ts` mapping `(pathPrefix, method) → deadlineMs`.
+- Fast reads (GET) get 5 s; heavy admin ops get up to 120 s; the global `REQUEST_DEADLINE_MS` env var is the fallback for unmatched routes.
+- A test asserts that every route family in `app.ts` has an explicit entry, preventing silent gaps when new routes are added.
+- A labeled Prometheus histogram `http_request_deadline_ms{route_family, method}` records the applied deadline for SLA alerting.
+
+---
+
+## Privacy-Preserving Financial Journey Funnel (#738)
+
+`frontend/src/telemetry/financialJourneyTelemetry.ts` instruments the deposit, withdraw, borrow, and repay funnels without handling PII.
+
+**Privacy guarantees:**
+
+| Concern | Mechanism |
+|---------|-----------|
+| Consent | Nothing buffered or sent until `setConsent(true)`; buffer cleared on revocation |
+| Wallet addresses | Session boundary uses `crypto.randomUUID()` nonce, never any user identifier |
+| Exact amounts | `classifyAmountTier()` buckets into `<100 / 100–999 / 1k–9999 / 10k+` |
+| Free-text | `sanitizeFunnelProperties()` allow-list drops all keys not in `{amountTier, errorCategory, stepIndex, isRetry}` |
+| Cross-session linkage | Nonce discarded on `endSession()` and on consent revocation |
+
+Events are delivered via the existing `UserJourneyTelemetry` transport, so no new backend surface is required. The backend receives only structured `JourneyEvent` objects with allow-listed property types.
+
+**Retention:** funnel events carry no user identifier. The backend analytics export service (`analyticsExportService.ts`) already applies daily pseudonymization to any subject references, so any funnel events that propagate to the reporting layer are covered by the existing redaction policy.

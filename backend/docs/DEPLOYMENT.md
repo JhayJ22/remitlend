@@ -196,3 +196,52 @@ The conformance kit is additive and does not change the public webhook payload s
 Existing consumers continue to receive the same event envelope; the kit only adds
 synthetic `conformance.*` event types and a new `webhooks:conformance` permission scope.
 No stored schema migration is required.
+
+## Per-Route Request Deadlines (#743)
+
+The backend enforces structured per-route request deadlines to prevent slow
+admin reconciliation routes from consuming the same timeout window as fast
+read endpoints, and to avoid dangerously long cancellation windows on light
+endpoints.
+
+### Configuration
+
+Deadlines are defined in `src/middleware/deadlineConfig.ts` as a prioritised
+list of `(pathPrefix, method, deadlineMs)` entries. The first matching entry
+wins. If no entry matches, the global `REQUEST_DEADLINE_MS` environment
+variable is used (defaulting to `30 000` ms).
+
+Environment variable:
+
+| Variable              | Default  | Description                                      |
+|-----------------------|----------|--------------------------------------------------|
+| `REQUEST_DEADLINE_MS` | `30000`  | Global fallback deadline when no route matches.  |
+
+Clients may request a narrower window via the `x-request-timeout-ms` header.
+The server never honours a client-requested value above the per-route ceiling.
+
+### Representative timeouts
+
+| Route family                    | Method | Deadline   |
+|---------------------------------|--------|------------|
+| `GET /api/v1/pool/*`            | GET    | 5 000 ms   |
+| `POST /api/v1/pool/submit`      | POST   | 30 000 ms  |
+| `POST /api/v1/admin/reindex`    | POST   | 120 000 ms |
+| `* /api/v1/admin/*`             | *      | 30 000 ms  |
+| `POST /api/v1/analytics/reports`| POST   | 30 000 ms  |
+| `GET /health*`                  | *      | 5 000 ms   |
+
+### Prometheus metric
+
+The middleware emits a labeled histogram to track the applied deadline per
+request so SLA violations are alertable:
+
+```
+http_request_deadline_ms{route_family="<prefix>", method="<HTTP_METHOD>"} <ms>
+```
+
+**Buckets:** `2000, 3000, 5000, 10000, 15000, 20000, 30000, 60000, 120000`
+
+Suggested alert: fire when the 99th-percentile deadline bucket for
+`GET /api/v1/pool` or `GET /api/v1/loans` exceeds `5 000 ms`, indicating
+the config has drifted or a route family was miscategorised.

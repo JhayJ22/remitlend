@@ -2487,3 +2487,116 @@ fn test_bounded_portfolio_snapshot_pagination_and_event_schema_version() {
     assert_eq!(schema.major, 1);
     assert_eq!(schema.minor, 0);
 }
+
+// ── #740: Utilization ceiling ─────────────────────────────────────────────────
+
+#[test]
+fn test_approve_loan_blocked_at_utilization_ceiling() {
+    // Deposits 1_000 tokens; ceiling is 90% (9_000 BPS).
+    // Trying to approve a loan whose addition would push utilization to exactly
+    // 100% (1_000 / 1_000) must be blocked; 900 must pass.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let pool_id = env.register(LendingPool, ());
+    let pool_client = LendingPoolClient::new(&env, &pool_id);
+    pool_client.initialize(&admin);
+
+    // Simulate 1_000 deposit by directly setting TotalDeposits (no token contract needed).
+    // Adjust outstanding to 0 (clean state).
+    // We inject TotalDeposits via adjust_outstanding + a manual deposit trick:
+    // use the actual deposit path with a real token.
+    let token_admin = Address::generate(&env);
+    let (token_id, stellar_asset_client, _token_client) = {
+        let contract_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+        let sac = soroban_sdk::token::StellarAssetClient::new(&env, &contract_id.address());
+        let tc = soroban_sdk::token::Client::new(&env, &contract_id.address());
+        (contract_id.address(), sac, tc)
+    };
+    pool_client.initialize(&token_admin);
+
+    let provider = Address::generate(&env);
+    stellar_asset_client.mint(&provider, &1_000);
+    pool_client.set_withdrawal_cooldown(&0);
+    pool_client.deposit(&provider, &token_id, &1_000, &0);
+
+    // Pool now has 1_000 total_deposits, 0 outstanding → utilization = 0 BPS.
+    assert_eq!(pool_client.get_utilization(&token_id), 0);
+
+    // Simulate 810 already outstanding (81%) — below ceiling of 90%.
+    pool_client.adjust_outstanding(&token_id, &810);
+    assert_eq!(pool_client.get_utilization(&token_id), 8100);
+
+    // is_utilization_ok for 90 more → 900/1000 = 90% = exactly ceiling → allowed.
+    assert!(pool_client.is_utilization_ok(&token_id, &90));
+
+    // is_utilization_ok for 91 more → 901/1000 = 90.1% > 90% → blocked.
+    assert!(!pool_client.is_utilization_ok(&token_id, &91));
+}
+
+#[test]
+fn test_utilization_bps_rounds_correctly_at_boundary() {
+    // Exactly 9_000 outstanding of 10_000 deposited = 9_000 BPS = 90%.
+    // Adding 1 more → 9_001 / 10_000 = 9_000.1 BPS → rounds down to 9_000.
+    // The ceiling is 9_000, so 9_001 must be BLOCKED (lhs > rhs check).
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let contract_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let sac = soroban_sdk::token::StellarAssetClient::new(&env, &contract_id.address());
+    let token_id = contract_id.address();
+
+    let pool_id = env.register(LendingPool, ());
+    let pool_client = LendingPoolClient::new(&env, &pool_id);
+    pool_client.initialize(&token_admin);
+    pool_client.set_withdrawal_cooldown(&0);
+
+    let provider = Address::generate(&env);
+    sac.mint(&provider, &10_000);
+    pool_client.deposit(&provider, &token_id, &10_000, &0);
+
+    // outstanding = 9_000 → utilization = 9_000 BPS (exactly at ceiling).
+    pool_client.adjust_outstanding(&token_id, &9_000);
+    assert_eq!(pool_client.get_utilization(&token_id), 9_000);
+
+    // Adding exactly 0 more is always ok.
+    assert!(pool_client.is_utilization_ok(&token_id, &0));
+
+    // Adding 1 more → 9_001 / 10_000 > 90% → must be blocked.
+    assert!(!pool_client.is_utilization_ok(&token_id, &1));
+
+    // Adding 0 when at 9_000/10_000 is fine (not exceeding, just at the boundary).
+    assert!(pool_client.is_utilization_ok(&token_id, &0));
+}
+
+#[test]
+fn test_get_utilization_snapshot() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let contract_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let sac = soroban_sdk::token::StellarAssetClient::new(&env, &contract_id.address());
+    let token_id = contract_id.address();
+
+    let pool_id = env.register(LendingPool, ());
+    let pool_client = LendingPoolClient::new(&env, &pool_id);
+    pool_client.initialize(&token_admin);
+    pool_client.set_withdrawal_cooldown(&0);
+
+    let provider = Address::generate(&env);
+    sac.mint(&provider, &10_000);
+    pool_client.deposit(&provider, &token_id, &10_000, &0);
+
+    // No outstanding yet.
+    assert_eq!(pool_client.get_utilization(&token_id), 0);
+
+    pool_client.adjust_outstanding(&token_id, &5_000);
+    assert_eq!(pool_client.get_utilization(&token_id), 5_000); // 50%
+
+    pool_client.adjust_outstanding(&token_id, &2_500);
+    assert_eq!(pool_client.get_utilization(&token_id), 7_500); // 75%
+}

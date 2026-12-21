@@ -27,6 +27,8 @@ pub trait LendingPoolInterface {
     fn is_paused(env: Env) -> bool;
     fn pool_balance(env: Env, token: Address) -> i128;
     fn get_total_outstanding(env: Env, token: Address) -> i128;
+    fn get_utilization(env: Env, token: Address) -> u32;
+    fn is_utilization_ok(env: Env, token: Address, loan_amount: i128) -> bool;
 }
 
 mod events;
@@ -73,6 +75,8 @@ pub enum LoanError {
     RiskChangePending = 31,
     /// The pending risk change has not yet reached its execution ledger.
     TimelockNotElapsed = 32,
+    /// Approving this loan would push pool utilization above the ceiling (#740).
+    UtilizationExceeded = 33,
 }
 
 /// Maximum page size enforced on bounded loan portfolio snapshot queries (#710).
@@ -153,6 +157,11 @@ pub struct Loan {
     // Capped at MaxExtensions to prevent indefinite deferral.
     pub extension_count: u32,
     pub term_ledgers: u32,
+    /// Rate frozen at approval (#741). All interest accrual uses this value
+    /// so governance rate changes are non-retroactive. Equals `interest_rate_bps`
+    /// for loans originated after this field was introduced; zero for
+    /// legacy loans (migration helper reads `interest_rate_bps` as fallback).
+    pub fixed_rate_bps: u32,
 }
 
 #[contracttype]
@@ -428,9 +437,18 @@ impl LoanManager {
         let elapsed_ledgers = current_ledger - loan.last_interest_ledger;
         const PRECISION: i128 = 1_000_000;
 
+        // Use the frozen rate for all approved loans (#741). Legacy loans that
+        // were approved before fixed_rate_bps existed have fixed_rate_bps == 0;
+        // fall back to interest_rate_bps so their accrual is unchanged.
+        let effective_rate_bps = if loan.fixed_rate_bps > 0 {
+            loan.fixed_rate_bps
+        } else {
+            loan.interest_rate_bps
+        };
+
         // Calculate interest with high precision. Intermediate values are checked for overflow.
         let numerator = remaining_principal
-            .checked_mul(loan.interest_rate_bps as i128)
+            .checked_mul(effective_rate_bps as i128)
             .and_then(|v| v.checked_mul(elapsed_ledgers as i128))
             .and_then(|v| v.checked_mul(PRECISION))
             .ok_or(LoanError::AmountTooLarge)?;
@@ -1213,6 +1231,8 @@ impl LoanManager {
             interest_residual: 0,
             extension_count: 0,
             term_ledgers: term,
+            // fixed_rate_bps is 0 until approve_loan snapshots the final rate (#741).
+            fixed_rate_bps: 0,
         };
 
         env.storage()
@@ -1308,6 +1328,11 @@ impl LoanManager {
             return Err(LoanError::InsufficientPoolLiquidity);
         }
 
+        // Cross-contract utilization ceiling check (#740).
+        if !pool_client.is_utilization_ok(&token, &loan.amount) {
+            return Err(LoanError::UtilizationExceeded);
+        }
+
         // ── EFFECTS (all state mutations before any external calls) ─────────
         // Capture values used in the transfer before mutating loan fields.
         let borrower = loan.borrower.clone();
@@ -1318,6 +1343,9 @@ impl LoanManager {
         loan.due_date = env.ledger().sequence() + term_ledgers;
         loan.last_interest_ledger = env.ledger().sequence();
         loan.last_late_fee_ledger = Self::grace_ends_ledger(&env, loan.due_date);
+        // Freeze the rate at approval (#741). Any future governance change to
+        // InterestRateBps or the rate oracle will not affect this loan.
+        loan.fixed_rate_bps = loan.interest_rate_bps;
         Self::adjust_total_outstanding(&env, &token, transfer_amount);
 
         // Commit state before any cross-contract call (CEI pattern).
