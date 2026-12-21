@@ -162,6 +162,135 @@ A payment moves through four distinct, ordered stages. Each stage is kept
 separate so a delay or failure is attributable to one layer:
 
 | Timeline state | Meaning | Authoritative source | Event time |
+## Issued credentials
+
+**Source of truth:** `backend/src/services/apiKeyService.ts`,
+`backend/migrations/1814000000000_credential-lifecycle.js`, and
+`backend/migrations/1809000000000_api-keys.js`.
+
+```
+requested ──► approved ──► suspended ──► approved
+                 │             │
+                 ├──► rotated  └──► revoked
+                 └──► revoked
+```
+
+| State | Meaning | Behaviour |
+| --- | --- | --- |
+| `requested` | Approval request with no secret material. | Cannot authenticate; expires if not approved before `expires_at`. |
+| `approved` | Active least-privilege credential. | Accepted only for its configured audience; every authentication reads authoritative database state. |
+| `suspended` | Temporarily disabled by the owner. | Rejected immediately; `approved` restores access after review. |
+| `rotated` | Superseded during a bounded overlap window. | Accepted only until `overlap_until`, so replicas/workers converge before hard revocation. |
+| `revoked` | Terminal revocation. | Rejected consistently by every replica; repeated revoke is idempotent. |
+
+Each transition writes `credential_state_events` and an audit-log entry in the
+same transaction as the `api_keys` update. Audience mismatches, expired
+credentials, suspended credentials, and stale rotated credentials are rejected
+with `401` before any route handler can produce a financial side effect.
+
+---
+
+## Indexer and checkpoints
+
+**Source of truth:** `backend/src/services/eventIndexer.ts`,
+`backend/src/services/ledgerCheckpoints.ts`, the `indexer_state` and
+`ledger_checkpoints` tables.
+
+| Object | States | Notes |
+| --- | --- | --- |
+| Indexer cursor (`indexer_state.last_ledger`) | monotonically increasing ledger number | Advances only after a chunk is stored; `GREATEST()` guards make rewinds impossible. |
+| Indexed event | `stored` or `quarantined` | Events that fail validation/decoding are quarantined (`1778000000008_quarantine-events.js`) rather than dropped, and can be replayed. |
+| Ledger checkpoint | `verified` or `suspect` (`1802000000000_create-ledger-checkpoints.js`) | `suspect` forces reconciliation against chain state before the cursor is trusted. |
+
+Failure behaviour: a failed chunk leaves the cursor untouched, so the same range
+is retried on the next pass (at-least-once); inserts are idempotent on event id,
+so replays do not duplicate events.
+
+---
+
+## Emergency pause
+
+**Source of truth:** `backend/src/middleware/pauseGuard.ts`,
+`backend/migrations/1801000000000_create-pause-state-table.js`, and the global
+`Paused` flag in the contracts.
+
+```
+unpaused ──► paused ──► unpaused
+```
+
+- While **paused**, every state-mutating API request is rejected before it can
+  reach the chain; read paths keep working so users can see why.
+- Entering or leaving the paused state is an admin action and is written to the
+  audit log (`audit_logs`) with actor and reason.
+- The chain flag is authoritative: if the API and the chain disagree (for
+  example after a partial migration), the chain wins and the API state is
+  reconciled from indexer events.
+
+### Lending pool pause matrix
+
+**Source of truth:** `contracts/lending_pool/src/lib.rs` (`PauseFlags`, the
+`pause*`/`unpause*` admin functions, and the `is_*_paused` views).
+
+The lending pool has a global `Paused` flag plus three per-operation bits. An
+operation is blocked when either its bit or the global flag is set.
+
+| Entry point | Global `Paused` | Deposits bit (1) | Withdrawals bit (2) | Yield bit (4) |
+|---|---|---|---|---|
+| `deposit` | blocked | blocked | allowed | allowed |
+| `withdraw` | blocked | allowed | blocked | allowed |
+| `distribute_yield` | blocked | allowed | allowed | blocked |
+| `emergency_withdraw` | **not checked** | **not checked** | **not checked** | **not checked** |
+
+- `emergency_withdraw` skips the pause checks and the withdrawal cooldown by
+  design, so providers can always exit. It also ignores the global `Paused`
+  flag.
+- Views (`get_*`, `preview_*`, `is_*`) are never blocked.
+
+**Admin controls** (all require admin auth):
+
+- Global: `pause`, `unpause`.
+- Per-operation: `pause_deposits_only`, `pause_withdrawals_only`,
+  `pause_yield_only`, `unpause_deposits`, `unpause_withdrawals`,
+  `unpause_yield`, `unpause_all`. Each changes only its own bit.
+- Bulk: `set_pause_flags(pause_deposits, pause_withdrawals, pause_yield)`
+  sets all three bits at once.
+
+**Queryable state:** `is_paused` (global), `is_deposits_paused`,
+`is_withdrawals_paused`, `is_yield_paused`, `is_any_paused`, and
+`get_pause_flags_raw` (bit field: 1 = deposits, 2 = withdrawals, 4 = yield).
+
+**Events:** `PoolPaused` / `PoolUnpaused` for the global flag, and
+`PauseFlagsUpdated` (data: raw `u32` bit field) for every per-operation change.
+The backend indexer maps only `PoolPaused` / `PoolUnpaused` to the API-wide
+pause state, so a per-operation pause does not block API requests. The chain
+rejects the blocked operation instead.
+
+**Not yet cascaded:** the loan manager's `require_not_paused` checks only the
+pool's global `is_paused()`, not the per-operation bits.
+
+---
+
+## Cross-layer invariants
+
+These hold at every point in time:
+
+1. **No floating point in money paths.** Amounts are integer stroops end to end
+   (`money-policy.json` → generated policy files → contracts and backend).
+2. **Chain state wins.** Any projection that disagrees with a contract read is
+   corrected towards the chain by a reconciler, never the reverse.
+3. **Derived status never moves backwards** for a loan lifetime (`Repaid` never
+   becomes `Approved`); corrections add new records instead of rewriting them.
+4. **Every state change is attributable** — each transition writes an audit
+   event or an indexed event carrying the actor, the loan/remittance id, and
+   the trace id.
+5. **Every resource is bounded.** Pagination, rate limits, `pollTransaction`
+   attempts, and webhook attempt caps are fixed numbers, never unbounded loops.
+
+---
+
+## Failure, retry, and rollback matrix
+
+| Failure | Detected by | Retry | Rollback / recovery |
 | --- | --- | --- | --- |
 | `wallet_submitted` | Wallet signed and handed the envelope to the API. | Client submission record | Submission timestamp |
 | `pending_confirmation` | `sendTransaction` accepted the envelope; awaiting ledger inclusion. | `sorobanService.submitSignedTx` (`submitted`) | RPC acceptance time |
@@ -242,3 +371,41 @@ The timeline must be covered for: delayed indexing (`finalized` →
 finality (`pending_confirmation` → `finalized`), backend outage
 (`awaiting_posting`), duplicate events (collapsed), and regression against the
 transitions documented above.
+| Doc ↔ contract enum + DB constraints | `cd backend && npm test -- domainStateMachineDocs` | Every state in this document still exists in code (and the contract enum has no undocumented state) |
+| Contract lifecycle | `cd contracts && cargo test -p loan_manager` | Transition rules, termination, and on-chain invariants |
+| Transaction outcomes | `cd backend && npm test -- sorobanService` | Submission, confirmation, and dependency-failure paths |
+| Indexer cursor safety | `cd backend && npm test -- eventIndexer` | Chunk retry, idempotency, quarantine |
+| Trace context propagation | `cd backend && npm test -- traceContext` | Header parsing/echo, soft-fail on invalid input, span derivation |
+
+Any change to a state above requires updating this document **and** the owning
+code in the same pull request; the documentation test enforces it.
+
+delivery never mutates `status`.
+
+---
+
+## Remittance Corridor, Canonical Proof, Freshness & Conflict Review States (#660, #661, #662, #664)
+
+- **Corridor catalog (`corridor_catalog_entries.status`)**: `active` | `deprecated` | `retired`
+  - **Provider availability (`provider_status`)**: `available` | `degraded` | `unavailable`
+- **FX quotes (`fx_quotes.status`, #663)**:
+  - `active` -> `authorized` | `expired` | `cancelled`
+  - `authorized` -> `settled` (records `realized_rate_scaled`, `realized_payout_minor`, `rate_variance_bps`)
+  - `settled`, `expired`, `cancelled` are terminal.
+- **Corridor tariffs (`corridor_tariffs.status`, #667)**: `active` | `deprecated` | `retired`
+- **Payout provider health (`corridor_payout_providers.health_status`, #665)**: `healthy` | `degraded` | `outage`
+- **Payout attempts (`payout_attempts.state`, #665)**:
+  - `pre_submission` -> `submitted` | `ambiguous_in_flight` | `failed_retryable` | `failed_terminal`
+  - `submitted` -> `settled` | `ambiguous_in_flight` | `failed_terminal`
+  - `ambiguous_in_flight` -> `settled` | `failed_retryable` | `failed_terminal`
+  - `settled`, `failed_retryable`, `failed_terminal` are terminal per attempt (`failed_retryable` permits safe failover to a new attempt; `ambiguous_in_flight` and `settled` block failover).
+- **Canonical proof verification (`canonical_proof_records.verification_status`)**: `verified` | `provisional` | `unverified` | `rejected` | `conflicted`
+- **Evidence freshness (`freshness_status` / `freshness_outcome`)**:
+  - `fresh` -> `accept`
+  - `stale` -> `reject` | `downgrade_to_provisional` | `require_review` (per `source_type` policy)
+  - `invalid_future_timestamp` -> `reject`
+- **Proof conflict review queue (`proof_conflict_cases.status`)**:
+  - `open` -> `in_review` | `escalated` | `resolved_accepted` | `resolved_rejected`
+  - `in_review` -> `escalated` | `resolved_accepted` | `resolved_rejected`
+  - `escalated` -> `in_review` | `resolved_accepted` | `resolved_rejected`
+  - `resolved_accepted`, `resolved_rejected` are terminal (no further transitions permitted).

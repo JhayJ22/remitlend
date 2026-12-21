@@ -85,9 +85,22 @@ fn finalize_succeeds_and_updates_local_and_remote_state() {
 
     set_ts(&env, 1000);
     client.propose_admin_transfer(&proposed, &signers, &1, &MIN_TIMELOCK_SECONDS);
+    let proposal_id = client.get_pending_transfer().id;
+    assert_eq!(
+        client.get_proposal_status(&proposal_id),
+        Some(ProposalStatus::Queued)
+    );
+    assert_eq!(
+        client.get_pending_transfer().status,
+        ProposalStatus::Active
+    );
     client.approve_transfer(&s);
 
     set_ts(&env, 1000 + MIN_TIMELOCK_SECONDS + 1);
+    assert_eq!(
+        client.get_proposal_status(&proposal_id),
+        Some(ProposalStatus::Executable)
+    );
 
     // Call finalize
     client.finalize_admin_transfer(&admin);
@@ -99,6 +112,11 @@ fn finalize_succeeds_and_updates_local_and_remote_state() {
     // 2. Remote state updated (MockTarget)
     let target_client = MockTargetClient::new(&env, &target);
     assert_eq!(target_client.get_admin(), proposed);
+    let history = client
+        .get_proposal_history(&proposal_id)
+        .expect("executed proposal remains auditable");
+    assert_eq!(history.status, ProposalStatus::Executed);
+    assert_eq!(history.proposal.proposed_admin, proposed);
 }
 
 #[test]
@@ -355,9 +373,46 @@ fn cancel_clears_pending() {
         &1,
         &MIN_TIMELOCK_SECONDS,
     );
+    let proposal_id = client.get_pending_transfer().id;
     assert!(client.has_pending_transfer());
     client.cancel_admin_transfer();
     assert!(!client.has_pending_transfer());
+    let history = client
+        .get_proposal_history(&proposal_id)
+        .expect("cancelled proposal remains auditable");
+    assert_eq!(history.status, ProposalStatus::Cancelled);
+    assert_eq!(
+        history.reason,
+        Some(soroban_sdk::String::from_str(&env, "Cancelled by current admin"))
+    );
+}
+
+#[test]
+fn cancellation_accepts_a_reason_and_preserves_it_in_history() {
+    let (env, client, _, _) = setup();
+    let signer = Address::generate(&env);
+    let signers = Vec::from_slice(&env, core::slice::from_ref(&signer));
+    client.propose_admin_transfer(
+        &Address::generate(&env),
+        &signers,
+        &1,
+        &MIN_TIMELOCK_SECONDS,
+    );
+    let proposal_id = client.get_pending_transfer().id;
+    let empty_reason = soroban_sdk::String::from_str(&env, "");
+    assert_eq!(
+        client.try_cancel_admin_transfer_with_reason(&empty_reason),
+        Err(Ok(GovernanceError::InvalidReason))
+    );
+    assert!(client.has_pending_transfer());
+    let reason = soroban_sdk::String::from_str(&env, "risk review");
+
+    client.cancel_admin_transfer_with_reason(&reason);
+
+    let history = client
+        .get_proposal_history(&proposal_id)
+        .expect("cancelled proposal remains auditable");
+    assert_eq!(history.reason, Some(reason));
 }
 
 #[test]
@@ -426,6 +481,7 @@ fn expire_proposal_works_after_ttl() {
     // Create proposal
     set_ts(&env, 1000);
     client.propose_admin_transfer(&proposed, &signers, &1, &MIN_TIMELOCK_SECONDS);
+    let proposal_id = client.get_pending_transfer().id;
     assert!(client.has_pending_transfer());
 
     // Move past TTL
@@ -437,6 +493,14 @@ fn expire_proposal_works_after_ttl() {
 
     // Proposal should be gone
     assert!(!client.has_pending_transfer());
+    let history = client
+        .get_proposal_history(&proposal_id)
+        .expect("expired proposal remains auditable");
+    assert_eq!(history.status, ProposalStatus::Expired);
+    assert_eq!(
+        history.terminal_at,
+        1000 + PROPOSAL_TTL_SECONDS
+    );
 }
 
 #[test]
@@ -785,7 +849,10 @@ fn sweep_removes_only_expired_proposals() {
     // Admin transfer (t=1000) and pause #1/#2 are now past TTL; #3 is not.
     set_ts(&env, PROPOSAL_TTL_SECONDS + 1000);
     assert_eq!(client.sweep_expired(&10), 3);
-    assert_eq!(env.events().all().len(), 3); // one ProposalSwept per removal
+    assert_eq!(
+        env.events().all().len(),
+        4
+    ); // admin terminal event plus one ProposalSwept per removal
 
     assert!(!client.has_pending_transfer());
     assert!(!pause_proposal_exists(&env, &contract, 1));

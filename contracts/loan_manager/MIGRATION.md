@@ -78,6 +78,20 @@ If a DataKey needs to be renamed:
 
 ## Testing Migrations
 
+The sanitized `loan_manager_v3_schema_v1.csv` snapshot and its typed replay
+adapter in `test_fixtures/` capture a supported pre-v2 `Loan` storage shape.
+The snapshot records source contract version (3), storage schema version (1),
+and the omitted `extension_count` / `term_ledgers` fields. Values and addresses
+are synthetic; it is not derived from production user storage.
+
+The replay test reads the archived layout through the current lazy migration
+path, checks all preserved accounting fields and v2 defaults, then reads it
+again after `migrate()` records the current schema. A malformed legacy value is
+also tested to ensure the read fails explicitly and leaves the stored value
+unchanged. Changes to a fixture must be reviewed together with its source and
+schema version metadata and the assertions that define expected migration
+behavior.
+
 When testing a migration:
 1. Create a test that deploys the old contract version
 2. Initialize data using the old schema

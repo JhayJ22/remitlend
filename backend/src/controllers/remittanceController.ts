@@ -15,7 +15,18 @@ import logger from '../utils/logger.js';
  * with Freighter wallet. Returns XDR for preview and signing.
  */
 export const createRemittance = asyncHandler(async (req: Request, res: Response) => {
-  const { recipientAddress, amount, fromCurrency, toCurrency, memo } = req.body;
+  const {
+    recipientAddress,
+    amount,
+    fromCurrency,
+    toCurrency,
+    memo,
+    corridorId,
+    corridorVersion,
+    kycTier,
+    fxQuoteId,
+    tariffVersion,
+  } = req.body;
 
   // Get sender address from JWT (added by requireJwtAuth middleware)
   const senderAddress = req.user?.publicKey;
@@ -29,6 +40,10 @@ export const createRemittance = asyncHandler(async (req: Request, res: Response)
     recipient: recipientAddress,
     amount,
     currency: fromCurrency,
+    corridorId,
+    corridorVersion,
+    fxQuoteId,
+    tariffVersion,
   });
 
   const remittance = await remittanceService.createRemittance({
@@ -38,6 +53,11 @@ export const createRemittance = asyncHandler(async (req: Request, res: Response)
     toCurrency,
     memo,
     senderAddress,
+    corridorId,
+    corridorVersion,
+    kycTier,
+    fxQuoteId,
+    tariffVersion,
   });
 
   res.status(201).json({
@@ -176,6 +196,14 @@ export const getRemittances = asyncHandler(async (req: Request, res: Response) =
   res.json({
     success: true,
     data: remittances,
+    pageInfo: {
+      hasNext: nextCursor !== null,
+      nextCursor,
+      snapshotSeq: actualSnapshotSeq.toString(),
+      limit,
+      totalAtSnapshot,
+    },
+    // Deprecated: use pageInfo instead
     page: {
       next_cursor: nextCursor,
       snapshot_seq: actualSnapshotSeq.toString(),
@@ -245,7 +273,7 @@ export const submitRemittanceTransaction = asyncHandler(async (req: Request, res
 
     if (remittance.senderId !== senderAddress) {
       // Indistinguishable from a missing record so existence is not revealed (#519).
-    throw AppError.notFound('Remittance not found');
+      throw AppError.notFound('Remittance not found');
     }
 
     if (remittance.status !== 'pending') {

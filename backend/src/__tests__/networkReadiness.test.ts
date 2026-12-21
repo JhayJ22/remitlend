@@ -31,7 +31,7 @@ import { Networks } from '@stellar/stellar-sdk';
 const VALID_CONTRACT =
   'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
 const VALID_ACCOUNT =
-  'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN';
+  'GDMXEN6HSK37JAFLFXOFI6F2X2PMY6C264VJKS47H6YW4IZQGQNGMNPK';
 
 // ── Shared env snapshots and helpers ─────────────────────────────────────────
 
@@ -82,9 +82,12 @@ jest.unstable_mockModule('../db/connection.js', () => ({
   default: {
     query: jest.fn<() => Promise<unknown>>().mockResolvedValue({ rows: [], rowCount: 0 }),
   },
+  pool: {},
   query: jest.fn<() => Promise<unknown>>().mockResolvedValue({ rows: [], rowCount: 0 }),
   getClient: jest.fn(),
   withTransaction: jest.fn(),
+  closePool: jest.fn(),
+  PoolSaturatedError: class PoolSaturatedError extends Error {},
 }));
 
 jest.unstable_mockModule('../services/cacheService.js', () => ({
@@ -505,5 +508,8 @@ describe('GET /version includes supportedVersions', () => {
     expect(res.body.supportedVersions).toHaveProperty('minApiVersion');
     expect(res.body.supportedVersions).toHaveProperty('maxApiVersion');
     expect(res.body.supportedVersions).toHaveProperty('deprecatedVersions');
+    expect(res.body.supportedVersions).toHaveProperty('currentVersion', 'v1');
+    expect(res.body.supportedVersions).toHaveProperty('capabilities');
+    expect(res.body.supportedVersions.generatedAt).toEqual(expect.any(String));
   });
 });

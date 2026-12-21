@@ -5,6 +5,13 @@ import { query } from '../db/connection.js';
 import { withTransaction } from '../db/transaction.js';
 import { AppError } from '../errors/AppError.js';
 import logger from '../utils/logger.js';
+import {
+  corridorCatalogService,
+  decimalToMinorUnits,
+  type KycTier,
+} from './corridorCatalogService.js';
+import { fxQuoteService, validateQuoteForAuthorizationPure } from './fxQuoteService.js';
+import { tariffDisclosureService, type FeeDisclosure } from './tariffDisclosureService.js';
 
 export interface CreateRemittancePayload {
   recipientAddress: string;
@@ -13,6 +20,11 @@ export interface CreateRemittancePayload {
   toCurrency: string;
   memo?: string;
   senderAddress: string;
+  corridorId?: string;
+  corridorVersion?: number;
+  kycTier?: KycTier;
+  fxQuoteId?: string;
+  tariffVersion?: number;
 }
 
 export interface Remittance {
@@ -24,6 +36,15 @@ export interface Remittance {
   toCurrency: string;
   memo?: string;
   status: 'pending' | 'processing' | 'completed' | 'failed';
+  corridorId?: string | null;
+  corridorVersion?: number | null;
+  fxQuoteId?: string | null;
+  quotedRateScaled?: string | null;
+  realizedRateScaled?: string | null;
+  tariffId?: string | null;
+  tariffVersion?: number | null;
+  feeDisclosure?: FeeDisclosure | null;
+  totalFeeMinor?: string | null;
   transactionHash?: string;
   xdr?: string;
   createdAt: string;
@@ -92,6 +113,60 @@ export const remittanceService = {
     const normalizedFromCurrency = normalizeCurrency(payload.fromCurrency);
     const normalizedToCurrency = normalizeCurrency(payload.toCurrency);
 
+    // Validate corridor selection before opening a DB transaction or building XDR
+    // so stale or unsupported corridor selections never cause partial side effects.
+    let validatedCorridorId: string | null = null;
+    let validatedCorridorVersion: number | null = null;
+    const sendAmountMinor = decimalToMinorUnits(payload.amount);
+
+    if (payload.corridorId !== undefined) {
+      if (payload.corridorVersion === undefined) {
+        throw AppError.badRequest('corridorVersion is required when corridorId is specified');
+      }
+      const validatedCorridor = await corridorCatalogService.validateSelection({
+        corridorId: payload.corridorId,
+        corridorVersion: payload.corridorVersion,
+        fromCurrency: normalizedFromCurrency,
+        toCurrency: normalizedToCurrency,
+        amountMinor: sendAmountMinor,
+        kycTier: payload.kycTier,
+      });
+      validatedCorridorId = validatedCorridor.corridorId;
+      validatedCorridorVersion = validatedCorridor.version;
+    }
+
+    // Validate FX quote before authorization / XDR build so expired quotes fail
+    // with zero partial financial side effects (#663).
+    let validatedQuoteId: string | null = null;
+    let quotedRateScaled: string | null = null;
+    if (payload.fxQuoteId !== undefined) {
+      const quote = await fxQuoteService.getQuote(payload.fxQuoteId);
+      validateQuoteForAuthorizationPure(quote, {
+        sendCurrency: normalizedFromCurrency,
+        payoutCurrency: normalizedToCurrency,
+        sendAmountMinor,
+        remittanceId: id,
+      });
+      validatedQuoteId = quote.id;
+      quotedRateScaled = quote.quotedRateScaled;
+    }
+
+    // Calculate corridor-specific fee disclosure from versioned tariff (#667).
+    let feeDisclosure: FeeDisclosure | null = null;
+    if (validatedCorridorId !== null) {
+      const maybeTariff = await tariffDisclosureService.getTariff(
+        validatedCorridorId,
+        payload.tariffVersion,
+      );
+      if (maybeTariff || payload.tariffVersion !== undefined) {
+        feeDisclosure = await tariffDisclosureService.calculateDisclosure({
+          corridorId: validatedCorridorId,
+          tariffVersion: payload.tariffVersion,
+          sendAmountMinor,
+        });
+      }
+    }
+
     try {
       const networkPassphrase = getStellarNetworkPassphrase();
       const server = createSorobanRpcServer();
@@ -120,10 +195,19 @@ export const remittanceService = {
       // Wrap all DB writes in a transaction so a partial failure cannot leave
       // the database in an inconsistent half-written state.
       return await withTransaction(async (client) => {
+        if (validatedQuoteId !== null) {
+          await fxQuoteService.authorizeQuote(validatedQuoteId, {
+            sendCurrency: normalizedFromCurrency,
+            payoutCurrency: normalizedToCurrency,
+            sendAmountMinor,
+            remittanceId: id,
+          });
+        }
+
         const result = await client.query(
           `INSERT INTO remittances
-           (id, sender_id, recipient_address, amount, from_currency, to_currency, memo, status, xdr, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           (id, sender_id, recipient_address, amount, from_currency, to_currency, memo, status, xdr, corridor_id, corridor_version, created_at, updated_at, fx_quote_id, quoted_rate_scaled, tariff_id, tariff_version, fee_disclosure, total_fee_minor)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19)
            RETURNING *`,
           [
             id,
@@ -135,8 +219,16 @@ export const remittanceService = {
             payload.memo || null,
             'pending',
             xdr,
+            validatedCorridorId,
+            validatedCorridorVersion,
             now,
             now,
+            validatedQuoteId,
+            quotedRateScaled,
+            feeDisclosure?.tariffId ?? null,
+            feeDisclosure?.tariffVersion ?? null,
+            feeDisclosure ? JSON.stringify(feeDisclosure) : null,
+            feeDisclosure?.totalFeeMinor ?? null,
           ],
         );
 
@@ -155,6 +247,15 @@ export const remittanceService = {
           toCurrency: record.to_currency,
           memo: record.memo,
           status: record.status,
+          corridorId: record.corridor_id ?? null,
+          corridorVersion: record.corridor_version ?? null,
+          fxQuoteId: record.fx_quote_id ?? validatedQuoteId,
+          quotedRateScaled: record.quoted_rate_scaled ?? quotedRateScaled,
+          realizedRateScaled: record.realized_rate_scaled ?? null,
+          tariffId: record.tariff_id ?? feeDisclosure?.tariffId ?? null,
+          tariffVersion: record.tariff_version ?? feeDisclosure?.tariffVersion ?? null,
+          feeDisclosure: record.fee_disclosure ?? feeDisclosure,
+          totalFeeMinor: record.total_fee_minor ?? feeDisclosure?.totalFeeMinor ?? null,
           transactionHash: record.transaction_hash,
           xdr: record.xdr,
           createdAt: record.created_at.toISOString(),
@@ -257,6 +358,15 @@ export const remittanceService = {
         toCurrency: r.to_currency,
         memo: r.memo,
         status: r.status,
+        corridorId: r.corridor_id ?? null,
+        corridorVersion: r.corridor_version ?? null,
+        fxQuoteId: r.fx_quote_id ?? null,
+        quotedRateScaled: r.quoted_rate_scaled ?? null,
+        realizedRateScaled: r.realized_rate_scaled ?? null,
+        tariffId: r.tariff_id ?? null,
+        tariffVersion: r.tariff_version ?? null,
+        feeDisclosure: r.fee_disclosure ?? null,
+        totalFeeMinor: r.total_fee_minor ?? null,
         transactionHash: r.transaction_hash,
         xdr: r.xdr,
         createdAt: r.created_at.toISOString(),
@@ -300,6 +410,15 @@ export const remittanceService = {
         toCurrency: r.to_currency,
         memo: r.memo,
         status: r.status,
+        corridorId: r.corridor_id ?? null,
+        corridorVersion: r.corridor_version ?? null,
+        fxQuoteId: r.fx_quote_id ?? null,
+        quotedRateScaled: r.quoted_rate_scaled ?? null,
+        realizedRateScaled: r.realized_rate_scaled ?? null,
+        tariffId: r.tariff_id ?? null,
+        tariffVersion: r.tariff_version ?? null,
+        feeDisclosure: r.fee_disclosure ?? null,
+        totalFeeMinor: r.total_fee_minor ?? null,
         transactionHash: r.transaction_hash,
         xdr: r.xdr,
         createdAt: r.created_at.toISOString(),
@@ -346,6 +465,15 @@ export const remittanceService = {
         toCurrency: r.to_currency,
         memo: r.memo,
         status: r.status,
+        corridorId: r.corridor_id ?? null,
+        corridorVersion: r.corridor_version ?? null,
+        fxQuoteId: r.fx_quote_id ?? null,
+        quotedRateScaled: r.quoted_rate_scaled ?? null,
+        realizedRateScaled: r.realized_rate_scaled ?? null,
+        tariffId: r.tariff_id ?? null,
+        tariffVersion: r.tariff_version ?? null,
+        feeDisclosure: r.fee_disclosure ?? null,
+        totalFeeMinor: r.total_fee_minor ?? null,
         transactionHash: r.transaction_hash,
         xdr: r.xdr,
         createdAt: r.created_at.toISOString(),

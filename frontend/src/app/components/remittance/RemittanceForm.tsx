@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Card, CardHeader, CardTitle, CardContent } from "../ui/Card";
@@ -23,15 +23,19 @@ import {
 import { useContractToast } from "../../hooks/useContractToast";
 import { STELLAR_NETWORK_LABEL } from "../../utils/stellarNetwork";
 import {
+  DEFAULT_CORRIDOR_CATALOG,
   MEMO_MAX_LENGTH,
   REMITTANCE_FORM_DEFAULTS,
   REMITTANCE_TOKENS,
   remittanceSchema,
+  validateCorridorSelectionClient,
   type RemittanceFormValues,
 } from "../../../lib/validation/remittance";
+import type { CorridorCatalogEntry } from "../../../types/remittance";
 
 interface RemittanceFormProps {
   onSuccess?: () => void;
+  corridors?: CorridorCatalogEntry[];
 }
 
 // A remittance counts as a duplicate if the same recipient/amount/token is
@@ -39,11 +43,15 @@ interface RemittanceFormProps {
 // backed validation the ad-hoc version never had.
 const DUPLICATE_WINDOW_MS = 5 * 60 * 1000;
 
-export function RemittanceForm({ onSuccess }: RemittanceFormProps) {
+export function RemittanceForm({
+  onSuccess,
+  corridors = DEFAULT_CORRIDOR_CATALOG,
+}: RemittanceFormProps) {
   const txPreview = useTransactionPreview();
   const mutation = useCreateRemittance();
   const toast = useContractToast();
   const { data: existingRemittances } = useRemittances();
+  const [selectedCorridorId, setSelectedCorridorId] = useState<string>("");
 
   const {
     register,
@@ -92,16 +100,24 @@ export function RemittanceForm({ onSuccess }: RemittanceFormProps) {
     });
   };
 
+  const selectedCorridor = useMemo(
+    () => corridors.find((c) => c.corridorId === selectedCorridorId),
+    [corridors, selectedCorridorId],
+  );
+
   const submitRemittance = async (values: RemittanceFormValues) => {
     const numAmount = parseAmount(values.amount);
     try {
       await mutation.mutateAsync({
         amount: numAmount,
         fromCurrency: values.token,
-        toCurrency: values.token,
+        toCurrency: selectedCorridor?.payoutCurrency ?? values.token,
         recipientAddress: values.recipientAddress.trim(),
         memo: values.memo ? values.memo : undefined,
-      });
+        ...(selectedCorridor
+          ? { corridorId: selectedCorridor.corridorId, corridorVersion: selectedCorridor.version }
+          : {}),
+      } as Parameters<typeof mutation.mutateAsync>[0]);
 
       toast.success("Success!", "Remittance sent successfully");
       reset(REMITTANCE_FORM_DEFAULTS);
@@ -115,6 +131,19 @@ export function RemittanceForm({ onSuccess }: RemittanceFormProps) {
 
   const onValid = async (values: RemittanceFormValues) => {
     clearErrors("root");
+
+    if (selectedCorridorId) {
+      const corridorError = validateCorridorSelectionClient(selectedCorridor, {
+        selectedVersion: selectedCorridor?.version,
+        sendCurrency: values.token,
+        amountDecimal: values.amount,
+      });
+      if (corridorError) {
+        setError("root", { type: "corridor", message: corridorError });
+        toast.error("Unsupported Corridor", corridorError);
+        return;
+      }
+    }
 
     const duplicate = findDuplicate(values);
     if (duplicate) {
@@ -194,6 +223,38 @@ export function RemittanceForm({ onSuccess }: RemittanceFormProps) {
             {/* Token Selection */}
             <div className="space-y-2">
               <label
+                htmlFor="corridor"
+                className="block text-sm font-semibold text-zinc-900 dark:text-zinc-50"
+              >
+                Corridor <span className="text-zinc-400">(optional)</span>
+              </label>
+              <select
+                id="corridor"
+                disabled={isBusy}
+                value={selectedCorridorId}
+                onChange={(e) => setSelectedCorridorId(e.target.value)}
+                className="w-full px-3 py-2 border border-zinc-300 rounded-lg bg-white dark:bg-zinc-900 dark:border-zinc-700 text-zinc-900 dark:text-zinc-50 focus:outline-none focus:ring-2 focus:ring-indigo-600 dark:focus:ring-indigo-400"
+              >
+                <option value="">Direct Stellar transfer (no corridor)</option>
+                {corridors.map((c) => (
+                  <option key={`${c.corridorId}-v${c.version}`} value={c.corridorId}>
+                    {c.originCountry} → {c.destinationCountry} ({c.sendCurrency}/{c.payoutCurrency})
+                    • {c.settlementWindowLabel} • v{c.version}
+                    {c.providerStatus === "unavailable" ? " [Unavailable]" : ""}
+                  </option>
+                ))}
+              </select>
+              {selectedCorridor && (
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Provider: {selectedCorridor.providerId} ({selectedCorridor.providerStatus}) •
+                  Settlement: {selectedCorridor.settlementWindowLabel} • Catalog v
+                  {selectedCorridor.version}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <label
                 htmlFor="token"
                 className="block text-sm font-semibold text-zinc-900 dark:text-zinc-50"
               >
@@ -235,9 +296,13 @@ export function RemittanceForm({ onSuccess }: RemittanceFormProps) {
               }
               onBlur={(e) => {
                 const formatted = formatAmountOnBlur(e.target.value, token);
-                setValue("amount", formatted && formatted !== e.target.value ? formatted : e.target.value, {
-                  shouldValidate: true,
-                });
+                setValue(
+                  "amount",
+                  formatted && formatted !== e.target.value ? formatted : e.target.value,
+                  {
+                    shouldValidate: true,
+                  },
+                );
               }}
               disabled={isBusy}
               required
@@ -298,7 +363,11 @@ export function RemittanceForm({ onSuccess }: RemittanceFormProps) {
 
             {/* Action Buttons */}
             <div className="flex gap-3 pt-4">
-              <Button type="submit" disabled={isBusy || !recipientAddress || !amount} className="flex-1">
+              <Button
+                type="submit"
+                disabled={isBusy || !recipientAddress || !amount}
+                className="flex-1"
+              >
                 {isBusy ? (
                   <div role="status" className="flex items-center">
                     <Loader className="h-4 w-4 mr-2 animate-spin" />

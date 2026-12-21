@@ -3,14 +3,6 @@ import { Pool } from 'pg';
 import { deepRedact } from '../utils/logger.js';
 import { maskValue } from './piiCrypto.js';
 import { auditLogService } from './auditLogService.js';
-import { deepRedact } from '../utils/logger';
-import { maskValue } from '../utils/masking.js';
-import { auditLogService } from './auditLogService';
-import { ledgerCheckpoints } from './ledgerCheckpoints';
-import { loanStateEventStore } from './loanStateEventStore';
-import { remittanceService } from './remittanceService';
-import { sorobanService } from './sorobanService';
-import { webhookDeliveryService } from './webhookDeliveryService';
 
 /**
  * Diagnostic bundle service.
@@ -576,61 +568,6 @@ export class DiagnosticBundleService {
     const traceIds = dedupeBounded(options.traceIds || [], INCIDENT_EVIDENCE_MAX_REFERENCES);
     for (const traceId of traceIds) {
       pushRef('trace', 'trace', traceId);
-    }
-
-    // Ledger checkpoints: bounded, best-effort.
-    try {
-      const checkpoints = await ledgerCheckpoints.getRecentCheckpoints(INCIDENT_EVIDENCE_MAX_REFERENCES);
-      for (const checkpoint of checkpoints || []) {
-        pushRef('checkpoint', 'ledger', (checkpoint as { id?: unknown }).id ?? checkpoint);
-      }
-    } catch {
-      // Checkpoint capture is best-effort; never fail bundle creation on it.
-    }
-
-    // State references from the authoritative stores/services. Only pointers
-    // (ids/keys) are captured, never the underlying state payloads.
-    const stateSources: Array<{ source: string; loader: () => Promise<unknown[]> }> = [
-      {
-        source: 'loan_state_events',
-        loader: async () => {
-          const events = await loanStateEventStore.getEventsForIncident(normalizedIncidentId);
-          return (events || []).map((e: { id?: unknown }) => e.id);
-        },
-      },
-      {
-        source: 'remittance',
-        loader: async () => {
-          const refs = await remittanceService.getIncidentReferences(normalizedIncidentId);
-          return refs || [];
-        },
-      },
-      {
-        source: 'soroban',
-        loader: async () => {
-          const refs = await sorobanService.getIncidentReferences(normalizedIncidentId);
-          return refs || [];
-        },
-      },
-      {
-        source: 'webhook_delivery',
-        loader: async () => {
-          const refs = await webhookDeliveryService.getIncidentReferences(normalizedIncidentId);
-          return refs || [];
-        },
-      },
-    ];
-
-    for (const { source, loader } of stateSources) {
-      try {
-        const refs = await loader();
-        for (const ref of refs || []) {
-          pushRef('state', source, ref);
-        }
-      } catch {
-        // Individual state sources are best-effort; a failure in one must not
-        // prevent the bundle from capturing the others.
-      }
     }
 
     // Caller-supplied state references (bounded + deduped).

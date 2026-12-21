@@ -1,0 +1,40 @@
+{
+  "account": {
+    "sequence": "1000",
+    "balances": [
+      {
+        "balance": "5000.0000000",
+        "asset_type": "credit_alphanum4",
+        "asset_code": "USDC",
+        "asset_issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+      },
+      {
+        "balance": "100.0000000",
+        "asset_type": "native"
+      }
+    ]
+  },
+  "payments": {
+    "_embedded": {
+      "records": [
+        {
+          "id": "100000000001",
+          "paging_token": "100000000001",
+          "type": "payment",
+          "amount": "250.0000000",
+          "asset_type": "credit_alphanum4",
+          "asset_code": "USDC",
+          "transaction_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "created_at": "2026-01-01T00:00:00Z"
+        }
+      ]
+    }
+  },
+  "transaction": {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "successful": true,
+    "ledger": 1051,
+    "created_at": "2026-01-01T00:00:00Z"
+  }
+}

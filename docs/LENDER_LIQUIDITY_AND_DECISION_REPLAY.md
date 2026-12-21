@@ -1,0 +1,6 @@
+# Lender Liquidity Positions, Risk Acknowledgements, Score Consent & Decision Replay (#687, #693, #696, #700)
+
+- **Queued Withdrawal Liquidity Positions (`lenderWithdrawalQueueService.ts`, #687)**: Tracks exact integer stroops across `requestedStroops`, `eligibleStroops`, `queuedStroops`, and `completedStroops`, exposes explicit `delayReason` codes, and reconciles finalized on-chain withdrawal events idempotently by `txHash`.
+- **Lender Risk Acknowledgements (`lenderRiskAcknowledgementService.ts`, #693)**: Requires all four risk disclosures (`asset`, `liquidity`, `oracle`, `smartContract`), binds acknowledgements to version + SHA-256 digest, and forces renewed consent after any `materialChange: true` revision.
+- **Explicit Consent & Purpose Binding (`scoreInputConsentService.ts`, #696)**: Binds borrower consent to `(sourceCategory, purpose)`, blocks processing outside granted purposes or after revocation, and preserves revocation history without altering historical decision snapshots.
+- **Reviewer Decision Replay Console (`decisionReplayConsoleService.ts`, #700)**: Replays stored decisions from exact stored model/policy/input versions for authorized reviewers, surfaces score/eligibility drift, and signs review outcomes with HMAC-SHA256.
