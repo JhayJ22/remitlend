@@ -14,6 +14,7 @@ constraints, or the referenced files.
 - [Layer model](#layer-model)
 - [Loan lifecycle](#loan-lifecycle)
 - [Transaction submission and chain confirmation](#transaction-submission-and-chain-confirmation)
+- [Borrower payment timeline](#borrower-payment-timeline)
 - [Remittance records](#remittance-records)
 - [Notifications](#notifications)
 - [Webhook delivery](#webhook-delivery)
@@ -147,131 +148,20 @@ Stellar RPC `sendTransaction` / `pollTransaction` result values.
 - **Dependency failure (RPC down/timeout):** the original error is re-thrown to
   the caller after being counted as `status="error"` in
   `chain_confirmation_total` / `chain_confirmation_duration_seconds` with the
-  trace id attached, so an RPC outage is distinguishable from an on-chain
-  failure in dashboards.
-- **Observability:** outcomes are labelled from a bounded set — `success`,
-  `failed`, `not_found`, `unknown`, `error` — and every log line carries
-  `traceId`, `spanId`, and the outbound `traceparent`.
-- **Rollback:** a confirmed transaction is never rolled back client-side.
-  Recovery is a compensating transaction (e.g. a new `repay`, or an admin
-  correction) plus the reconcilers that re-read contract state.
-
-### Observability: trace context
-
-A single wallet action is traced end to end with W3C Trace Context (#414):
-
-| Hop | Where the trace is created / forwarded |
-| --- | --- |
-| Wallet → browser API calls | `frontend/src/app/lib/traceContext.ts` via `apiFetch` (`traceparent` header) |
-| Next.js BFF → backend | `frontend/src/app/api/recipients/[id]/reveal/route.ts` forwards a child span |
-| Inbound API request | `backend/src/middleware/traceContext.ts` (continues or starts a trace; echoes `traceparent`) |
-| Indexer pass | `eventIndexer.processChunk` runs each chunk in its own traced context |
-| Chain confirmation | `sorobanService.submitSignedTx` derives a child span per submission |
-| Outbound webhooks | `traceparent` header on every delivery (`webhookDeliveryService`, `webhookService`) |
-
-Invalid or oversized `traceparent` values are rejected softly (the request
-proceeds with a fresh trace) and counted as
-`trace_context_requests_total{source="invalid"}`.
+  trace id attached,
 
 ---
 
-## Remittance records
+## Borrower payment timeline
 
-**Source of truth:**
-`backend/migrations/1779000000009_create-remittances-table.js`
-(`check: "status IN ('pending', 'processing', 'completed', 'failed')"`).
+**Source of truth:** the states above (loan lifecycle + transaction submission)
+projected into the borrower-facing timeline. The timeline is a *read-only
+reconciliation view*: it never originates a financial mutation.
 
-```
-pending ──► processing ──► completed
-                 │
-                 └──────► failed
-```
+A payment moves through four distinct, ordered stages. Each stage is kept
+separate so a delay or failure is attributable to one layer:
 
-| State | Meaning | Allowed next states |
-| --- | --- | --- |
-| `pending` | Created, not yet submitted for processing. | `processing`, `failed` |
-| `processing` | Submitted; awaiting a terminal outcome. | `completed`, `failed` |
-| `completed` | Terminal success. | — |
-| `failed` | Terminal failure; a retry uses a new record. | — |
-
-Retries create a **new** remittance record (with an idempotency key) rather than
-resurrecting a `failed` row, so history is never rewritten and the financial
-record stays auditable. Amounts are stored as integer stroops.
-
----
-
-## Loan disputes
-
-**Source of truth:**
-`backend/src/services/disputeStateMachine.ts`
-(`loan_disputes.status`, migration `backend/migrations/1784000000014_add-loan-disputes.js`).
-
-```
-open ──► under_review ──► resolved
-                │
-                └───────► dismissed
-```
-
-| State | Meaning | Allowed next states |
-| --- | --- | --- |
-| `open` | Borrower contested a default. | `under_review` |
-| `under_review` | An admin is reviewing the dispute. | `resolved`, `dismissed` |
-| `resolved` | Terminal; corrected remittance data stored and score recomputed. | — |
-| `dismissed` | Terminal; default stands. | — |
-
-Only the borrower opens a dispute; only an admin performs the other transitions.
-Illegal transitions return `400`, and every transition is written to `audit_logs`
-(`dispute.transition`, with actor, previous state, new state and note).
-
----
-
-## Notifications
-
-**Source of truth:**
-`backend/migrations/1783000000013_notifications-add-status.js`
-(`CHECK (status IN ('unread', 'read', 'archived'))`).
-
-```
-unread ──► read ──► archived
-   └──────────────────┘
-```
-
-| State | Meaning | Transitions |
-| --- | --- | --- |
-| `unread` | Delivered to the inbox, not yet opened. | → `read`, → `archived` |
-| `read` | User opened it (idempotent — repeats are no-ops). | → `archived` |
-| `archived` | Hidden from the default inbox; retained until purge. | — |
-
-Retention is time-bounded (`NOTIFICATION_RETENTION_DAYS`,
-`READ_NOTIFICATION_RETENTION_DAYS`), so archiving is not deletion. Digest
-
----
-
-## Webhook delivery
-
-**Source of truth:** `backend/src/services/webhookService.ts`,
-`backend/src/services/webhookRetryProcessor.ts`, migrations
-`1778000000008_webhook-retry-logic.js` and `1786000000016_webhook-max-attempts.js`.
-
-```
-pending ──► delivered
-   │
-   └─► retrying (attempt_count < max_attempts) ──► failed (attempts exhausted)
-```
-
-| State | Meaning | Behaviour |
-| --- | --- | --- |
-| `pending` | Persisted, not yet attempted. | A worker picks it up on the next tick. |
-| `delivered` | Subscriber returned 2xx. | Terminal. |
-| `retrying` | Non-2xx or transport failure with attempts remaining. | Exponential backoff; `attempt_count` and `last_status_code` updated. |
-| `failed` | Attempts exhausted. | Terminal; reflected in the retry-queue-depth metric. |
-
-Signature verification is the subscriber's responsibility (see
-[webhooks.md](webhooks.md)). Every delivery carries a `traceparent`, so a
-subscriber can correlate the call with the event that caused it.
-
----
-
+| Timeline state | Meaning | Authoritative source | Event time |
 ## Issued credentials
 
 **Source of truth:** `backend/src/services/apiKeyService.ts`,
@@ -402,21 +292,85 @@ These hold at every point in time:
 
 | Failure | Detected by | Retry | Rollback / recovery |
 | --- | --- | --- | --- |
-| Contract call reverts | RPC error / `FAILED` status | No automatic retry — caller resubmits | State unchanged (atomic transition) |
-| RPC unreachable at submission | `sendTransaction` throws | Caller/UI retries with trace id attached | Nothing persisted on-chain |
-| Confirmation never observed | `pollTransaction` → `NOT_FOUND` | Re-query; never report success | Stays pending until observed |
-| Indexer chunk fails | Chunk error log + lag metric | Same range retried next pass | Cursor not advanced; idempotent inserts |
-| Event fails validation | Quarantine check | Manual replay from the quarantine table | Cursor may advance; payload retained |
-| Webhook delivery fails | Non-2xx / timeout | Exponential backoff to the attempt cap | Terminal `failed`; operator replay |
-| Stale projection (API ≠ chain) | Reconcilers, `suspect` checkpoints | Interval-based re-read | Projection overwritten from the chain |
-| Instrumentation regression | `trace_context_requests_total`, `chain_confirmation_*` | — | Observability only; never blocks a request |
+| `wallet_submitted` | Wallet signed and handed the envelope to the API. | Client submission record | Submission timestamp |
+| `pending_confirmation` | `sendTransaction` accepted the envelope; awaiting ledger inclusion. | `sorobanService.submitSignedTx` (`submitted`) | RPC acceptance time |
+| `finalized` | Ledger included the transaction (`SUCCESS`/`FAILED`). | `pollTransaction` result + tx hash | Ledger close time |
+| `posted` | Backend projection (`loan_history` / `loan_events`) reflects the finalized outcome. | `eventIndexer` / `loan_events` | Indexed event time |
 
----
+```mermaid
+stateDiagram-v2
+    [*] --> wallet_submitted: wallet signs
+    wallet_submitted --> pending_confirmation: sendTransaction accepted
+    wallet_submitted --> submission_failed: RPC ERROR / TRY_AGAIN_LATER
+    pending_confirmation --> finalized: SUCCESS / FAILED
+    pending_confirmation --> pending_confirmation: NOT_FOUND (re-query)
+    finalized --> posted: indexer projects event
+    finalized --> awaiting_posting: indexer lag / backend outage
+    awaiting_posting --> posted: indexer catches up
+    pending_confirmation --> needs_reconciliation: conflicting evidence
+    finalized --> needs_reconciliation: conflicting evidence
+    posted --> needs_reconciliation: conflicting evidence
+    submission_failed --> [*]
+    posted --> [*]
+```
 
-## Verification
+### Allowed transitions
 
-| Check | Command | Covers |
+| From | To | Trigger |
 | --- | --- | --- |
+| `wallet_submitted` | `pending_confirmation` | `sendTransaction` accepted the envelope |
+| `wallet_submitted` | `submission_failed` | RPC returned `ERROR` / `TRY_AGAIN_LATER` |
+| `pending_confirmation` | `finalized` | `pollTransaction` returned `SUCCESS` or `FAILED` |
+| `pending_confirmation` | `pending_confirmation` | `NOT_FOUND` within the poll window (re-query only) |
+| `finalized` | `posted` | Indexed event observed for the tx hash |
+| `finalized` | `awaiting_posting` | Indexer lag or backend outage after finality |
+| `awaiting_posting` | `posted` | Indexer catches up |
+| any non-terminal | `needs_reconciliation` | Conflicting or missing evidence |
+| `needs_reconciliation` | prior state | Evidence re-read and reconciled (read-only) |
+
+### Display rules
+
+- Every transition renders an **event time** and a **source** (e.g. `wallet`,
+  `stellar-rpc`, `indexer`, `backend-api`). A transition without a source is
+  never shown as authoritative.
+- `pending_confirmation` is **distinct** from `finalized` and `posted`. A
+  transaction that is merely accepted by RPC is never displayed as finalized or
+  posted.
+- `finalized` is shown only with a tx hash from `pollTransaction`; `posted` is
+  shown only when an indexed event references that same tx hash.
+- Duplicate events for the same tx hash collapse to a single transition; the
+  earliest authoritative event time wins.
+
+### Conflicting or missing evidence
+
+When the timeline cannot reconcile — e.g. a `posted` event with no matching
+`finalized` tx, a `FAILED` tx that the projection shows as `posted`, or a
+missing event time/source — the timeline enters `needs_reconciliation`:
+
+- It is an **explicit, recoverable** state, not a silent success or failure.
+- It surfaces a **support reference** (the loan id + tx hash, or the trace id
+  from the failing dependency) so the borrower can quote it to support.
+- Recovery is **read-only**: refreshing re-reads chain state, the transaction
+  result, and indexed events. It never resubmits the payment.
+
+### Refresh and retry
+
+- Refresh/retry on the timeline is **read-only**. It re-queries the
+  transaction result and indexed events and re-renders; it never calls
+  `submitSignedTx` or any other financial mutation implicitly.
+- Resubmitting a payment is always an explicit, separately-authorized user
+  action with a fresh wallet signature.
+- When a dependency (RPC, indexer, backend) is unavailable, the timeline keeps
+  the last authoritative state and shows the dependency as unavailable rather
+  than inventing a later state.
+
+### Verification
+
+The timeline must be covered for: delayed indexing (`finalized` →
+`awaiting_posting` → `posted`), failed submission (`submission_failed`),
+finality (`pending_confirmation` → `finalized`), backend outage
+(`awaiting_posting`), duplicate events (collapsed), and regression against the
+transitions documented above.
 | Doc ↔ contract enum + DB constraints | `cd backend && npm test -- domainStateMachineDocs` | Every state in this document still exists in code (and the contract enum has no undocumented state) |
 | Contract lifecycle | `cd contracts && cargo test -p loan_manager` | Transition rules, termination, and on-chain invariants |
 | Transaction outcomes | `cd backend && npm test -- sorobanService` | Submission, confirmation, and dependency-failure paths |
