@@ -321,6 +321,69 @@ preview from self-entered income and obligations. The preview is an estimate onl
 it never changes eligibility, credit scores, or any authoritative financial record,
 and it never triggers credit-score processing.
 
+No existing tables are modified. The `consent_ledger` table and `consent_effective` view
+are purely additive. No OpenAPI changes are required beyond the new routes (the Swagger
+JSDoc in `userRoutes.ts` documents them). No frontend build changes.
+
+---
+
+## Ledger reconciliation report (Issue #962)
+
+Operators need a deterministic, read-only way to compare financial journal
+postings against finalized chain events without mutating either source.
+
+### Run evidence record
+
+Every reconciliation run persists an immutable evidence record capturing:
+
+| Field | Description |
+|---|---|
+| `run_id` | Unique identifier for the run |
+| `network` | Bounded network identifier (e.g. `testnet`, `mainnet`) |
+| `contract_ids` | Sorted list of contract IDs included in the run |
+| `ledger_range` | `{ from, to }` inclusive ledger sequence bounds |
+| `decoder_version` | Version of the event decoder used to normalize chain events |
+| `started_at` / `ended_at` | Run timestamps (UTC) |
+| `input_digest` | Deterministic SHA-256 digest over the canonicalized input rows |
+| `status` | `running` / `completed` / `interrupted` / `failed` |
+
+Rerunning the same inputs (same network, contracts, ledger range, decoder
+version, and journal rows) MUST yield the same `input_digest` and the same
+findings set.
+
+### Findings
+
+Each finding links back to both sides of the comparison:
+
+- `journal_operation_id` — the journal posting operation ID (when present)
+- `chain_event_id` — the chain event ID (when present)
+- `kind` — one of:
+  - `missing_event` — journal posting has no matching finalized chain event
+  - `duplicate_event` — more than one chain event matches a single posting
+  - `amount_mismatch` — matched pair differs in amount
+  - `asset_mismatch` — matched pair differs in asset code/issuer
+  - `delayed_finality` — event exists but is not yet finalized at run time
+
+### Read-only guarantee
+
+Reconciliation NEVER auto-corrects balances or edits journal/chain sources.
+Authorized resolution is a separate, audited workflow that records an explicit
+operator action and audit log entry.
+
+### Bounded, resumable batches
+
+Large ledger ranges are processed in bounded batches with persisted checkpoints.
+An interrupted run resumes from the last committed checkpoint without
+reprocessing completed batches; incomplete checkpoints are marked `interrupted`
+and never reported as `completed`.
+
+### Safe operator interpretation
+
+- Treat findings as evidence, not instructions — do not manually edit balances.
+- Confirm `status = completed` and matching `input_digest` before acting.
+- `delayed_finality` findings may resolve on a later run once finality advances.
+- Escalate `missing_event` / `duplicate_event` / `amount_mismatch` / `asset_mismatch`
+  through the audited resolution workflow with the `run_id` and finding IDs attached.
 ### Preview states
 
 | State | Meaning | Allowed transitions |

@@ -1,7 +1,7 @@
 # Adaptive Catch-Up Scheduling Design
 
 **Status**: Design Phase  
-**Version**: 1.0  
+**Version**: 1.1  
 **Date**: 2026-10-16
 
 ## Executive Summary
@@ -15,6 +15,7 @@ Replace the fixed 30-second poll interval in EventIndexer with an adaptive sched
 3. **Maintain backward compatibility** with all existing API consumers and deployed contracts
 4. **Add observability** for indexer scheduling decisions and health
 5. **Enable operators** to tune behavior via environment variables
+6. **Isolate replay checkpoints** per consumer/projection and decoder/schema version so projections can advance independently
 
 ## Algorithm Overview
 
@@ -83,6 +84,78 @@ capped at: base_interval + backoff_max_ms
 
 Backoff applied to all modes on RPC failures
 ```
+
+## Per-Consumer Replay Checkpoints
+
+Multiple projections (e.g. balances, activity feed, notifications) may consume the same canonical events at different speeds and with different decoders. A single shared progress marker would let a fast consumer skip work still required by a slower one, so replay progress is keyed by the full consumer identity.
+
+### Checkpoint Key
+
+```
+(network, contract, consumer, decoder_version)
+```
+
+- `network`: chain/network identifier (e.g. `testnet`, `mainnet`)
+- `contract`: contract address being indexed
+- `consumer`: projection/consumer name (e.g. `balances`, `activity_feed`)
+- `decoder_version`: schema/decoder version string (e.g. `v1`, `v2`)
+
+### Checkpoint Table
+
+```sql
+CREATE TABLE indexer_replay_checkpoints (
+  id SERIAL PRIMARY KEY,
+  network VARCHAR(32) NOT NULL,
+  contract VARCHAR(56) NOT NULL,
+  consumer VARCHAR(64) NOT NULL,
+  decoder_version VARCHAR(32) NOT NULL,
+
+  -- Highest ledger fully committed by this consumer
+  last_committed_ledger BIGINT NOT NULL DEFAULT 0,
+  -- Monotonic guard: never regress below this value
+  high_water_ledger BIGINT NOT NULL DEFAULT 0,
+
+  -- Failed range tracking for diagnostics/metrics
+  last_failed_from_ledger BIGINT,
+  last_failed_to_ledger BIGINT,
+  last_error_message TEXT,
+
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+  UNIQUE (network, contract, consumer, decoder_version)
+);
+```
+
+### Commit Semantics
+
+1. A consumer reads events from `last_committed_ledger + 1` up to the batch end.
+2. The projection batch is applied inside a single DB transaction.
+3. The checkpoint is advanced **only after** the projection batch commits, in the same transaction where possible, and only monotonically (`new_ledger > high_water_ledger`).
+4. On process failure mid-batch, the transaction rolls back and the checkpoint remains at the last committed ledger; replay resumes from there.
+5. Replay is idempotent: projections must upsert by event identity so re-processing a ledger after a crash produces no duplicate state changes.
+
+### Decoder / Schema Version Changes
+
+A checkpoint is bound to its `decoder_version`. When a consumer's decoder version changes:
+
+- The new version starts from a fresh checkpoint key (no implicit reuse of the old version's progress).
+- Operators must either trigger an **explicit rebuild** for the new version, or record a **compatibility declaration** stating the new decoder can safely resume from the previous version's checkpoint (in which case the checkpoint is seeded from the prior version's `high_water_ledger`).
+- No decoder-version change may silently alter the active projection; rebuilds run against the new key and promotion is gated (see Promotion Guards).
+
+### Promotion Guards
+
+- Shadow rebuilds write to the new `(consumer, decoder_version)` checkpoint only.
+- Promotion of a rebuilt projection requires the new checkpoint to have caught up to the active checkpoint's `high_water_ledger` and to have no unresolved failed ranges.
+- Promotion never mutates the active checkpoint key implicitly; it is an explicit operator action.
+
+### Metrics (Per Consumer)
+
+- `indexer_consumer_lag_ledgers{network,contract,consumer,decoder_version}` (gauge) - chain tip minus `last_committed_ledger`
+- `indexer_consumer_failed_ranges{network,contract,consumer,decoder_version}` (gauge) - count of unresolved failed ranges
+- `indexer_consumer_checkpoint_ledger{network,contract,consumer,decoder_version}` (gauge) - current committed ledger
+
+Labels are limited to operational identifiers (network, contract, consumer, decoder version). No user PII is included in metrics or logs.
 
 ## State Persistence
 
@@ -233,6 +306,9 @@ INDEXER_ADAPTIVE_SCHEDULING=true
 - **Recovery**: After RPC recovers, scheduler adjusts based on lag
 
 ### Scenario 3: Ledger Gap + Slow Recovery
+- **Gap detected**: 200-ledger gap between last committed ledger and chain tip
+- **Recovery**: Scheduler enters Catch-Up mode, processes in 500-ledger batches
+- **Per-consumer**: Each consumer resumes from its own `last_committed_ledger`; a consumer that failed mid-batch replays from its last committed ledger without affecting others
 - **Gap detected**: 200-ledger gap
 - **Mode**: Catch-Up (3s interval, 500 batch)
 - **RPC slow**: Poll takes 10s, backoff applied

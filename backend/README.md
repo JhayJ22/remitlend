@@ -2,6 +2,64 @@
 
 ## Bulk partner exports
 
+## Transactional outbox for domain-event delivery
+
+Domain mutations that must notify external consumers persist an **outbox record in the
+same database transaction** as the mutation itself. The mutation and the outbox insert
+commit or roll back together, so an event can never be published for state that rolled
+back, and a committed mutation can never lose its event to a process crash between
+commit and publish.
+
+### Delivery semantics
+
+- Dispatch is **at-least-once**. Each outbox record carries a stable `event_id`
+  (generated at insert time) that is reused on every delivery attempt, so consumers can
+  deduplicate safely on `event_id`.
+- A background dispatcher polls pending records and publishes them asynchronously to
+  the existing event/webhook paths. It reuses the existing retry/backoff, webhook
+  signature, and dead-letter conventions rather than introducing a parallel delivery
+  system.
+- Records are marked `dispatched` only after the downstream path acknowledges the
+  publish. A crash after commit and before publish simply leaves the record pending and
+  it is retried on the next poll.
+
+### States, retries, and terminal failure
+
+An outbox record moves through:
+
+- `pending` — persisted with the domain mutation, awaiting dispatch.
+- `dispatched` — acknowledged by the downstream event/webhook path.
+- `dead_letter` — terminal failure after the configured retry limit is exhausted.
+
+Retry limits follow the existing delivery retry policy. Transient provider failures are
+retried with backoff; permanent failures (e.g. rejected payload, 4xx from the provider)
+are moved to `dead_letter` immediately. `dead_letter` is terminal and requires operator
+intervention; records are never silently dropped.
+
+### Payload versioning and redaction
+
+Each record stores a `payload_version` alongside the payload so consumers can handle
+schema evolution. Sensitive fields are excluded or redacted before the record is
+persisted, using the same redaction profile as the existing event/webhook payloads.
+
+### Retention and operator visibility
+
+Dispatched records are retained for the configured retention window and then pruned;
+`dead_letter` records are retained until an operator resolves them. Operators can
+inspect pending and dead-letter records and their attempt counts, and can requeue a
+dead-letter record after fixing the underlying cause.
+
+### Verification and recovery
+
+Operational verification covers: a crash injected after commit and before publish
+(record remains pending and is delivered on retry), duplicate delivery (same
+`event_id`, consumer deduplicates), transient and permanent provider failures (retry
+vs. dead-letter), and database rollback (no outbox record is left behind). Metrics to
+watch are outbox backlog size, oldest pending age, dispatch attempt count, and
+dead-letter count. Recovery steps: inspect dead-letter records, fix the downstream
+cause, and requeue; pending records recover automatically on the next dispatcher poll.
+
+## Analytics: Historical Contract-State Snapshots
 Bulk partner exports are bounded and resumable. Each response returns at most `limit` records (default `100`, maximum `1000`) plus a `nextCursor` when more records remain.
 
 ### Ordering
@@ -71,6 +129,81 @@ Allowed transitions: `active -> paused`, `paused -> active`, `active -> revoked`
 
 ### Failure behavior
 
+| Field | Description |
+| --- | --- |
+| `alert_id` | Stable identifier, e.g. `slo.settlement.lag.p99` |
+| `owner` | Owning team from the on-call roster |
+| `severity` | `sev1`, `sev2`, or `sev3` |
+| `runbook` | Path to the runbook under `ops/runbooks/` |
+| `escalation` | Ordered escalation route (primary, secondary, incident commander) |
+| `slo` | The SLO expression and threshold the alert fires on |
+
+Supported states for an alert are `firing`, `acknowledged`, `recovering`, and
+`resolved`. Transitions are recorded in the `alert_events` table with the
+acknowledging actor, so acknowledgement and recovery are auditable. Alerts are
+read-only from the API; they are produced by the monitoring pipeline and cannot
+be created or mutated by clients.
+
+### Scheduled drill procedure
+
+Run the drill quarterly (and before any major release) with:
+
+```bash
+npm run ops:drill -- --alert-id <alert_id> --dry-run   # validate routing only
+npm run ops:drill -- --alert-id <alert_id>             # send test notification
+npm run ops:drill:report -- --drill-id <drill_id>      # ack/recovery metrics
+```
+
+The drill sends a synthetic notification through the real escalation route,
+records time-to-acknowledge and time-to-recovery, and writes a report. A drill
+that fails to deliver a notification, or that exceeds the acknowledgement
+target for the alert's severity, fails the command with a non-zero exit code.
+Drills never touch production financial state; the synthetic alert carries a
+`drill: true` marker and is excluded from SLO error budgets.
+
+## Incident evidence bundles
+
+`GET /api/ops/incidents/:incidentId/evidence` returns a bounded, redacted
+evidence bundle for a financial incident. Bundles are reproducible from the
+incident ID alone: the same incident ID yields the same bundle contents for the
+same retention window.
+
+The bundle schema (`contracts/ops/evidence-bundle.schema.json`) contains:
+
+| Field | Description |
+| --- | --- |
+| `incidentId` | Incident identifier the bundle was requested for |
+| `generatedAt` | Server timestamp (UTC, ISO 8601) the bundle was assembled |
+| `requestRefs` | Bounded list of request IDs (max 200) |
+| `traceRefs` | Bounded list of trace IDs (max 200) |
+| `checkpointRefs` | Ledger checkpoint references at incident time |
+| `stateRefs` | Pointers to authoritative state snapshots (no inline payloads) |
+| `redaction` | Redaction profile applied, always `default` unless overridden |
+
+Constraints and failure behavior:
+
+- References are capped at 200 per list; larger incidents return a `413` with
+  guidance to narrow the time window rather than a partial bundle.
+- Redaction is on by default: PII, tokens, and full request bodies are stripped.
+  An unredacted bundle requires the `ops:evidence:raw` scope and is audited.
+- Bundles are access-controlled: the caller needs the `ops:evidence:read` scope
+  and membership in the incident's owning team. Unauthorized requests return
+  `403` without revealing whether the incident exists.
+- Bundles are time-limited: links expire after 15 minutes and the stored bundle
+  is retained for 30 days, after which the endpoint returns `410 Gone`.
+- Unknown or expired incident IDs return `404`/`410` respectively; no partial
+  bundle is ever returned.
+
+Migration notes: the `incident_evidence` table and the `ops:evidence:*` scopes
+are additive. Existing clients are unaffected; the endpoint is new and gated
+behind the scopes above. No stored financial schema changes.
+
+## Clock skew and authoritative timestamps
+
+Each workflow has exactly one authoritative timestamp source. Services must not
+derive ordering from local clocks; use the persisted server timestamp recorded with
+the domain mutation (and, for outbox records, the insert timestamp) as the source of
+truth.
 - Invalid or stale actions (bad state transition, stale/expired intent, mismatched amount or beneficiary, revoked instruction) are rejected atomically with **no partial financial side effects**: no transfer is created and no instruction state is mutated.
 - Execution is idempotent per occurrence: retrying with the same occurrence id and a valid fresh intent does not create a duplicate transfer.
 - Dependency failures (e.g. beneficiary lookup or ledger submission unavailable) fail fast and leave the instruction and occurrence state unchanged.
