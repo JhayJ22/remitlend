@@ -434,6 +434,17 @@ delivery never mutates `status`.
 
 - **Corridor catalog (`corridor_catalog_entries.status`)**: `active` | `deprecated` | `retired`
   - **Provider availability (`provider_status`)**: `available` | `degraded` | `unavailable`
+- **FX quotes (`fx_quotes.status`, #663)**:
+  - `active` -> `authorized` | `expired` | `cancelled`
+  - `authorized` -> `settled` (records `realized_rate_scaled`, `realized_payout_minor`, `rate_variance_bps`)
+  - `settled`, `expired`, `cancelled` are terminal.
+- **Corridor tariffs (`corridor_tariffs.status`, #667)**: `active` | `deprecated` | `retired`
+- **Payout provider health (`corridor_payout_providers.health_status`, #665)**: `healthy` | `degraded` | `outage`
+- **Payout attempts (`payout_attempts.state`, #665)**:
+  - `pre_submission` -> `submitted` | `ambiguous_in_flight` | `failed_retryable` | `failed_terminal`
+  - `submitted` -> `settled` | `ambiguous_in_flight` | `failed_terminal`
+  - `ambiguous_in_flight` -> `settled` | `failed_retryable` | `failed_terminal`
+  - `settled`, `failed_retryable`, `failed_terminal` are terminal per attempt (`failed_retryable` permits safe failover to a new attempt; `ambiguous_in_flight` and `settled` block failover).
 - **Canonical proof verification (`canonical_proof_records.verification_status`)**: `verified` | `provisional` | `unverified` | `rejected` | `conflicted`
 - **Evidence freshness (`freshness_status` / `freshness_outcome`)**:
   - `fresh` -> `accept`
