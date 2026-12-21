@@ -1,6 +1,6 @@
 import { Pool } from 'pg';
-import { jobMetricsService } from './jobMetricsService';
-import { failoverAlertService } from './failoverAlertService';
+import { jobMetricsService } from './jobMetricsService.js';
+import { emitCriticalAlert } from './failoverAlertService.js';
 
 /**
  * Clock skew monitoring and authoritative timestamp policy.
@@ -212,11 +212,10 @@ export class ClockSkewService {
       `[clockSkew] ${severity} drift ${sample.driftMs}ms for ${sample.source}:${sample.sourceId}`,
     );
     try {
-      await failoverAlertService.raise({
-        type: 'clock_skew',
-        severity,
-        message: `Clock drift ${sample.driftMs}ms exceeds ${severity} threshold for ${sample.source}:${sample.sourceId}`,
-        metadata: {
+      await emitCriticalAlert({
+        title: `clock_skew_${severity}`,
+        description: `Clock drift ${sample.driftMs}ms exceeds ${severity} threshold for ${sample.source}:${sample.sourceId}`,
+        details: {
           source: sample.source,
           sourceId: sample.sourceId,
           driftMs: sample.driftMs,

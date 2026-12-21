@@ -14,6 +14,7 @@
     "test:tenant-isolation": "node --experimental-vm-modules node_modules/jest/bin/jest.js --selectProjects unit --runTestsByPath src/__tests__/tenantIsolation.test.ts",
     "test:rollback": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runTestsByPath src/__tests__/rollbackRehearsal.test.ts --testTimeout 300000",
     "test:dependency-failure": "node --experimental-vm-modules node_modules/jest/bin/jest.js --selectProjects fault-injection",
+    "check:runtime-controls": "tsx src/scripts/checkRuntimeControls.ts",
     "docs:check": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runTestsByPath src/__tests__/apiReference.test.ts src/__tests__/domainStateMachineDocs.test.ts src/__tests__/securityRegisterDocs.test.ts",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -40,7 +41,7 @@
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.1",
-    "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.303.0",
     "@opentelemetry/sdk-trace-base": "^2.12.0",
     "@sendgrid/mail": "^8.1.6",
     "@sentry/node": "^10.45.0",

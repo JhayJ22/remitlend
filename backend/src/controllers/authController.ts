@@ -145,12 +145,20 @@ export async function listAuditLogs(
   next: NextFunction,
 ): Promise<void> {
   try {
+    // ── Deprecation header for legacy ?page=N callers ───────────────────
+    if (typeof req.query.page !== 'undefined') {
+      res.set('Deprecation', 'true');
+      res.set('Sunset', process.env.API_LEGACY_SUNSET ?? 'Fri, 31 Jul 2027 00:00:00 GMT');
+      res.set('Link', '</api/v1/admin/audit-logs>; rel="successor-version"; title="Cursor pagination"');
+    }
+
     const result = await getAuditLogs({
       actor: req.query.actor as string | undefined,
       action: req.query.action as string | undefined,
       from: req.query.from as string | undefined,
       to: req.query.to as string | undefined,
       cursor: req.query.cursor as string | undefined,
+      snapshotSeq: req.query.snapshot_seq as string | undefined,
       limit: Number(req.query.limit ?? 25),
       withTotal: req.query.withTotal === 'true',
     } as AuditLogFilters);
@@ -213,7 +221,7 @@ export const refreshAccessToken = (req: Request, res: Response): void => {
   const decoded = verifyRefreshToken(refreshToken);
   if (!decoded) {
     logAuthFailure(req, undefined, 'invalid_refresh_token');
-    throw AppError.unauthorized('Invalid or expired refresh token', ErrorCode.INVALID_TOKEN);
+    throw AppError.unauthorized('Invalid or expired refresh token', ErrorCode.TOKEN_INVALID);
   }
 
   const newAccessToken = generateJwtToken(decoded.publicKey);

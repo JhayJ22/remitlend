@@ -16,11 +16,21 @@ import type {
 export interface LoanRequestParams {
   amount: number;
   borrower: string;
+  contractAddress?: string;
+  expiresAt?: string;
+  expiresAtUnix?: number;
+  unsignedXdr?: string;
+  networkPassphrase?: string;
 }
 
 export interface LoanRepaymentParams {
   loanId: number;
   amount: number;
+  contractAddress?: string;
+  expiresAt?: string;
+  expiresAtUnix?: number;
+  unsignedXdr?: string;
+  networkPassphrase?: string;
 }
 
 export interface DepositParams {
@@ -63,6 +73,13 @@ export function formatLoanRequest(params: LoanRequestParams): TransactionPreview
     balanceChanges,
     estimatedGasFee: "0.00001",
     network: "Stellar Testnet",
+    networkPassphrase: params.networkPassphrase,
+    contractAddress: params.contractAddress,
+    action: "Request Loan",
+    recipient: params.borrower,
+    expiresAt: params.expiresAt,
+    expiresAtUnix: params.expiresAtUnix,
+    unsignedXdr: params.unsignedXdr,
   };
 }
 
@@ -96,6 +113,13 @@ export function formatLoanRepayment(params: LoanRepaymentParams): TransactionPre
     balanceChanges,
     estimatedGasFee: "0.00001",
     network: "Stellar Testnet",
+    networkPassphrase: params.networkPassphrase,
+    contractAddress: params.contractAddress,
+    action: "Repay Loan",
+    recipient: params.contractAddress ?? "Lending Pool Contract",
+    expiresAt: params.expiresAt,
+    expiresAtUnix: params.expiresAtUnix,
+    unsignedXdr: params.unsignedXdr,
   };
 }
 

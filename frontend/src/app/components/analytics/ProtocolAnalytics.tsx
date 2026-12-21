@@ -19,6 +19,8 @@ import {
 import { useProtocolStats, type ProtocolStats } from "../../hooks/useApi";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/Card";
 import { Button } from "../ui/Button";
+import { downloadSignedAnalyticsExport } from "../../utils/analyticsExport";
+import { AnalyticsExportVerificationNotice } from "../security/AnalyticsExportVerificationNotice";
 
 export const DATE_RANGES = [30, 90, 365] as const;
 const COLORS = ["#4f46e5", "#16a34a", "#dc2626", "#d97706", "#0891b2", "#9333ea"];
@@ -54,19 +56,47 @@ function ChartCard({ title, label, children }: { title: string; label: string; c
   );
 }
 
+type ExportState =
+  | { status: "idle" }
+  | { status: "busy" }
+  | { status: "done"; manifestId: string }
+  | { status: "error"; message: string };
+
 export function ProtocolAnalytics() {
   const [days, setDays] = useState<number>(30);
+  const [exportState, setExportState] = useState<ExportState>({ status: "idle" });
   const { data, isLoading, isError, refetch } = useProtocolStats(days);
 
-  function exportCsv() {
+  /**
+   * Signed, lineage-aware export (#737): the backend regenerates the canonical
+   * CSV server-side, seals it with a manifest that records schema version,
+   * filters, source checkpoints, money units, and redaction policy, and the
+   * client refuses to save bytes whose digest does not match the manifest.
+   */
+  async function exportSignedReport() {
     if (!data) return;
-    const blob = new Blob([protocolStatsToCsv(data)], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `protocol-stats-${days}d.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setExportState({ status: "busy" });
+    try {
+      const minute = 60_000;
+      const to = new Date(Math.floor(Date.now() / minute) * minute);
+      const from = new Date(to.getTime() - days * 24 * 60 * 60 * 1000);
+      const bucket = days <= 30 ? "day" : days <= 90 ? "week" : "month";
+      const manifest = await downloadSignedAnalyticsExport({
+        reportType: "protocol_stats",
+        format: "csv",
+        filters: {
+          from: from.toISOString(),
+          to: to.toISOString(),
+          bucket,
+        },
+      });
+      setExportState({ status: "done", manifestId: manifest.manifestId });
+    } catch (error) {
+      setExportState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   return (
@@ -88,10 +118,34 @@ export function ProtocolAnalytics() {
             </button>
           ))}
         </div>
-        <Button onClick={exportCsv} disabled={!data} variant="outline">
-          Export CSV
+        <Button
+          onClick={exportSignedReport}
+          disabled={!data || exportState.status === "busy"}
+          variant="outline"
+        >
+          {exportState.status === "busy" ? "Signing export…" : "Export signed CSV"}
         </Button>
       </div>
+
+      <div aria-live="polite">
+        {exportState.status === "done" && (
+          <p
+            role="status"
+            data-testid="analytics-export-status"
+            className="text-sm text-emerald-700 dark:text-emerald-400"
+          >
+            Verified export saved with manifest {exportState.manifestId.slice(0, 12)}… (payload
+            digest matched the signed manifest).
+          </p>
+        )}
+        {exportState.status === "error" && (
+          <p role="alert" className="text-sm text-red-700 dark:text-red-400">
+            {exportState.message}
+          </p>
+        )}
+      </div>
+
+      <AnalyticsExportVerificationNotice />
 
       {isLoading && (
         <div role="status" aria-live="polite" className="text-sm text-zinc-500">

@@ -1,4 +1,5 @@
 use crate::{DataKey, Loan, LoanError, LoanManager, LoanManagerClient, LoanStatus};
+use crate::events::{LoanLifecycleEventV1, LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION};
 use lending_pool::{LendingPool, LendingPoolClient};
 use remittance_nft::{RemittanceNFT, RemittanceNFTClient};
 use soroban_sdk::testutils::{Events, Ledger as _};
@@ -6,6 +7,9 @@ use soroban_sdk::token::{Client as TokenClient, StellarAssetClient};
 use soroban_sdk::{
     contract, contractimpl, testutils::Address as _, Address, BytesN, Env, FromVal, String,
 };
+
+#[path = "../test_fixtures/loan_manager_v3_schema_v1.rs"]
+mod loan_manager_v3_schema_v1;
 
 fn create_test_commitment(env: &Env, value: u8) -> BytesN<32> {
     let mut commitment_bytes = [0u8; 32];
@@ -120,6 +124,94 @@ fn test_set_min_score_valid_update_emits_event() {
     assert_eq!(topic_0, soroban_sdk::Symbol::new(&env, "MinScoreUpdated"));
     assert_eq!(scores, (500, 650));
     assert_eq!(manager.get_min_score(), 650);
+}
+
+#[test]
+fn test_loan_lifecycle_event_v1_matches_committed_state_and_omits_failures() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+    let (manager, nft, pool, token, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+    nft.mint(
+        &borrower,
+        &600,
+        &BytesN::from_array(&env, &[0; 32]),
+        &String::from_str(&env, "ipfs://QmLifecycle"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+    StellarAssetClient::new(&env, &token).mint(&pool, &10_000);
+    StellarAssetClient::new(&env, &token).mint(&borrower, &10_000);
+
+    let loan_id = manager.request_loan(&borrower, &1_000, &17280);
+    let requested = env.events().all();
+    let request_event = requested.get(requested.len() - 1).unwrap();
+    assert_eq!(
+        soroban_sdk::Symbol::from_val(&env, &request_event.1.get(0).unwrap()),
+        soroban_sdk::Symbol::new(&env, "LoanLifecycleV1")
+    );
+    let request_payload =
+        LoanLifecycleEventV1::from_val(&env, &request_event.2).expect("lifecycle event payload");
+    assert_eq!(request_payload.schema_version, LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION);
+    assert_eq!(request_payload.action, soroban_sdk::Symbol::new(&env, "requested"));
+    assert_eq!(request_payload.loan_id, loan_id);
+    assert_eq!(request_payload.borrower, borrower);
+    assert_eq!(request_payload.status, LoanStatus::Pending);
+    assert_eq!(request_payload.amount, 1_000);
+
+    manager.approve_loan(&loan_id);
+    manager.repay(&borrower, &loan_id, &100);
+    let events_before_failure = env.events().all().len();
+    assert_eq!(
+        manager.try_repay(&borrower, &loan_id, &0),
+        Err(Ok(LoanError::InvalidAmount))
+    );
+    assert_eq!(env.events().all().len(), events_before_failure);
+
+    let events = env.events().all();
+    let repayment_event = events.get(events.len() - 1).unwrap();
+    let repayment =
+        LoanLifecycleEventV1::from_val(&env, &repayment_event.2).expect("lifecycle event payload");
+    let loan = manager.get_loan(&loan_id);
+    assert_eq!(repayment.schema_version, LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION);
+    assert_eq!(repayment.action, soroban_sdk::Symbol::new(&env, "repaid"));
+    assert_eq!(repayment.status, loan.status);
+    assert_eq!(repayment.principal_paid, loan.principal_paid);
+    assert_eq!(repayment.interest_paid, loan.interest_paid);
+    assert_eq!(repayment.collateral_amount, loan.collateral_amount);
+}
+
+#[test]
+fn test_loan_storage_mutators_publish_versioned_lifecycle_events() {
+    let source = include_str!("lib.rs");
+    let method_starts: Vec<usize> = source
+        .match_indices("    pub fn ")
+        .map(|(index, _)| index)
+        .collect();
+    let loan_write_markers = [
+        ".set(&DataKey::Loan(",
+        "persistent().set(&DataKey::Loan(",
+        "persistent().set(&loan_key, &loan)",
+        "persistent().remove(&loan_key)",
+        "loan.status = LoanStatus::",
+        "loan.collateral_amount =",
+        "loan.principal_paid =",
+    ];
+
+    for (index, start) in method_starts.iter().enumerate() {
+        let end = method_starts.get(index + 1).copied().unwrap_or(source.len());
+        let method = &source[*start..end];
+        let name = method
+            .strip_prefix("    pub fn ")
+            .and_then(|signature| signature.split('(').next())
+            .expect("public contract method name");
+        if loan_write_markers.iter().any(|marker| method.contains(marker)) {
+            assert!(
+                method.contains("events::loan_lifecycle_v1"),
+                "{name} mutates loan state without a versioned lifecycle event"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3913,7 +4005,7 @@ fn test_set_rate_oracle_emits_rate_oracle_updated_event() {
 
 #[test]
 fn test_lazy_migration_reads_legacy_loan_and_reports_storage_version() {
-    use crate::migration::{LoanV1, LEGACY_DEFAULT_TERM_LEDGERS, STORAGE_SCHEMA_VERSION};
+    use crate::migration::{LEGACY_DEFAULT_TERM_LEDGERS, STORAGE_SCHEMA_VERSION};
 
     let env = Env::default();
     env.mock_all_auths();
@@ -3924,22 +4016,16 @@ fn test_lazy_migration_reads_legacy_loan_and_reports_storage_version() {
     assert_eq!(manager.get_storage_version(), 1);
 
     // Write a loan in the old (v1) layout, as a pre-upgrade contract would have.
-    let legacy = LoanV1 {
-        borrower: borrower.clone(),
-        amount: 500,
-        collateral_amount: 0,
-        principal_paid: 0,
-        interest_paid: 0,
-        accrued_interest: 0,
-        late_fee_paid: 0,
-        accrued_late_fee: 0,
-        interest_rate_bps: 1200,
-        due_date: 1_000_000,
-        last_interest_ledger: 0,
-        last_late_fee_ledger: 0,
-        status: LoanStatus::Approved,
-        interest_residual: 0,
-    };
+    assert_eq!(loan_manager_v3_schema_v1::source_contract_version(), 3);
+    assert_eq!(
+        loan_manager_v3_schema_v1::storage_schema_version(),
+        crate::migration::LEGACY_SCHEMA_VERSION
+    );
+    assert_eq!(
+        loan_manager_v3_schema_v1::omitted_fields(),
+        vec!["extension_count", "term_ledgers"]
+    );
+    let legacy = loan_manager_v3_schema_v1::archived_loan(borrower.clone());
     env.as_contract(&manager.address, || {
         env.storage().persistent().set(&DataKey::Loan(77), &legacy);
     });
@@ -3947,10 +4033,310 @@ fn test_lazy_migration_reads_legacy_loan_and_reports_storage_version() {
     // Lazy migration: reading must not panic and fills new fields with defaults.
     let loan = manager.get_loan(&77);
     assert_eq!(loan.amount, 500);
+    assert_eq!(loan.collateral_amount, 125);
+    assert_eq!(loan.principal_paid, 100);
+    assert_eq!(loan.interest_paid, 15);
+    assert_eq!(loan.accrued_interest, 20);
+    assert_eq!(loan.late_fee_paid, 3);
+    assert_eq!(loan.accrued_late_fee, 7);
+    assert_eq!(loan.interest_residual, 99);
     assert_eq!(loan.extension_count, 0);
     assert_eq!(loan.term_ledgers, LEGACY_DEFAULT_TERM_LEDGERS);
+    // Legacy loans have fixed_rate_bps == 0 (pre-snapshot; fallback to interest_rate_bps).
+    assert_eq!(loan.fixed_rate_bps, 0);
 
     // migrate() records the new schema version.
     manager.migrate();
     assert_eq!(manager.get_storage_version(), STORAGE_SCHEMA_VERSION);
+    let migrated_after_upgrade = manager.get_loan(&77);
+    assert_eq!(migrated_after_upgrade.borrower, borrower);
+    assert_eq!(migrated_after_upgrade.collateral_amount, 125);
+    assert_eq!(migrated_after_upgrade.term_ledgers, LEGACY_DEFAULT_TERM_LEDGERS);
+    assert_eq!(migrated_after_upgrade.fixed_rate_bps, 0);
+}
+
+#[test]
+fn test_malformed_legacy_loan_fails_without_rewriting_storage() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (manager, _nft, _pool, _token, _admin) = setup_test(&env);
+
+    env.as_contract(&manager.address, || {
+        env.storage().persistent().set(&DataKey::Loan(78), &123u32);
+    });
+
+    assert!(manager.try_get_loan(&78).is_err());
+    let raw_value = env.as_contract(&manager.address, || {
+        env.storage()
+            .persistent()
+            .get::<DataKey, u32>(&DataKey::Loan(78))
+    });
+    assert_eq!(raw_value, Some(123));
+}
+
+#[test]
+fn test_mixed_version_cross_contract_upgrade_compatibility() {
+    use crate::migration::{LoanV1, LEGACY_DEFAULT_TERM_LEDGERS, STORAGE_SCHEMA_VERSION};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let (manager, _nft, _pool, _token, _admin) = setup_test(&env);
+    let borrower = Address::generate(&env);
+
+    // Pre-migration mixed-version state: v1 loan stored alongside v2 contract binary.
+    assert_eq!(manager.get_storage_version(), 1);
+    let legacy = LoanV1 {
+        borrower: borrower.clone(),
+        amount: 2_500,
+        collateral_amount: 500,
+        principal_paid: 250,
+        interest_paid: 25,
+        accrued_interest: 0,
+        late_fee_paid: 0,
+        accrued_late_fee: 0,
+        interest_rate_bps: 1000,
+        due_date: 250_000,
+        last_interest_ledger: 10,
+        last_late_fee_ledger: 10,
+        status: LoanStatus::Approved,
+        interest_residual: 0,
+    };
+    env.as_contract(&manager.address, || {
+        env.storage().persistent().set(&DataKey::Loan(1), &legacy);
+        env.storage().instance().set(&DataKey::LoanCounter, &1u32);
+    });
+
+    // Mixed-version read succeeds seamlessly before migration and preserves exact integer fields.
+    let before_mig = manager.get_loan(&1);
+    assert_eq!(before_mig.amount, 2_500);
+    assert_eq!(before_mig.principal_paid, 250);
+    assert_eq!(before_mig.extension_count, 0);
+    assert_eq!(before_mig.term_ledgers, LEGACY_DEFAULT_TERM_LEDGERS);
+
+    // Executing migrate() advances schema version idempotently without disturbing stored loan data.
+    manager.migrate();
+    assert_eq!(manager.get_storage_version(), STORAGE_SCHEMA_VERSION);
+    manager.migrate();
+    assert_eq!(manager.get_storage_version(), STORAGE_SCHEMA_VERSION);
+
+    let after_mig = manager.get_loan(&1);
+    assert_eq!(after_mig.amount, 2_500);
+    assert_eq!(after_mig.principal_paid, 250);
+}
+
+#[test]
+fn test_bounded_loan_snapshot_pagination_and_event_schema_version() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(LoanManager, ());
+    let manager = LoanManagerClient::new(&env, &contract_id);
+    let borrower = Address::generate(&env);
+
+    // Invalid limits rejected.
+    assert_eq!(
+        manager.try_get_loans_snapshot(&0, &0),
+        Err(Ok(LoanError::InvalidConfiguration))
+    );
+    assert_eq!(
+        manager.try_get_loans_snapshot(&0, &(MAX_LOAN_SNAPSHOT_PAGE_SIZE + 1)),
+        Err(Ok(LoanError::InvalidConfiguration))
+    );
+
+    // Seed 3 loans directly to verify deterministic cursor continuation.
+    env.as_contract(&contract_id, || {
+        env.storage().instance().set(&DataKey::LoanCounter, &3u32);
+        for id in 1..=3u32 {
+            let loan = Loan {
+                borrower: borrower.clone(),
+                amount: (id as i128) * 1_000,
+                collateral_amount: 0,
+                principal_paid: 0,
+                interest_paid: 0,
+                accrued_interest: 0,
+                late_fee_paid: 0,
+                accrued_late_fee: 0,
+                interest_rate_bps: 1000,
+                due_date: 100_000,
+                last_interest_ledger: 0,
+                last_late_fee_ledger: 0,
+                status: LoanStatus::Approved,
+                interest_residual: 0,
+                extension_count: 0,
+                term_ledgers: 17_280,
+                fixed_rate_bps: 1000,
+            };
+            env.storage().persistent().set(&DataKey::Loan(id), &loan);
+        }
+    });
+
+    let p1 = manager.get_loans_snapshot(&0, &2);
+    assert_eq!(p1.total_loans, 3);
+    assert_eq!(p1.items.len(), 2);
+    assert_eq!(p1.items.get(0).unwrap().loan_id, 1);
+    assert_eq!(p1.items.get(1).unwrap().loan_id, 2);
+    assert_eq!(p1.next_cursor, Some(3));
+
+    let p2 = manager.get_loans_snapshot(&3, &2);
+    assert_eq!(p2.items.len(), 1);
+    assert_eq!(p2.items.get(0).unwrap().loan_id, 3);
+    assert_eq!(p2.next_cursor, None);
+
+    assert_eq!(manager.get_event_schema_version(), (1, 0));
+}
+
+// ── #741: Rate snapshot — non-retroactive interest ───────────────────────────
+
+/// Integration test: an admin rate change must not alter interest owed by
+/// any loan approved *before* the change. Only new approvals pick up the
+/// new rate (#741).
+#[test]
+fn test_rate_change_does_not_affect_existing_loans() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let token_client = TokenClient::new(&env, &token_id);
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+
+    // Fund the pool.
+    stellar_token.mint(&pool_client, &100_000);
+
+    // Mint a score for borrower_a.
+    let borrower_a = Address::generate(&env);
+    nft_client.mint(
+        &borrower_a,
+        &600,
+        &soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
+        &String::from_str(&env, "ipfs://QmA"),
+        &create_test_commitment(&env, 1),
+        &None,
+    );
+
+    // ── 1. Approve loan_a at the current default rate (1_200 BPS = 12%) ──
+    env.ledger().set_sequence_number(1000);
+    let loan_id_a = manager.request_loan(&borrower_a, &10_000, &17280);
+    manager.approve_loan(&loan_id_a);
+
+    let loan_a_at_approval = manager.get_loan(&loan_id_a);
+    // fixed_rate_bps is snapshotted at approval.
+    assert_eq!(loan_a_at_approval.fixed_rate_bps, loan_a_at_approval.interest_rate_bps);
+    let original_fixed_rate = loan_a_at_approval.fixed_rate_bps;
+    assert!(original_fixed_rate > 0, "fixed_rate_bps must be non-zero after approval");
+
+    // ── 2. Admin changes the global interest rate ──
+    // The timelock applies in production; in tests mock_all_auths bypasses it.
+    let new_rate_bps: u32 = original_fixed_rate * 2; // double the rate
+    manager.set_interest_rate(&new_rate_bps);
+
+    // Verify the global config changed.
+    assert_eq!(manager.get_interest_rate(), new_rate_bps);
+
+    // ── 3. Accrue interest on loan_a after the rate change ──
+    // Advance time so interest can accrue.
+    env.ledger().set_sequence_number(2000); // 1_000 ledgers elapsed
+
+    let loan_a_after_rate_change = manager.get_loan(&loan_id_a);
+
+    // The fixed_rate_bps on the loan is unchanged — rate change is non-retroactive.
+    assert_eq!(loan_a_after_rate_change.fixed_rate_bps, original_fixed_rate,
+        "fixed_rate_bps must not change when the global rate is updated");
+
+    // Interest accrual uses the original frozen rate, not the new one.
+    // Verify by computing expected interest at the original rate.
+    let elapsed: i128 = 1_000;
+    let term: i128 = 17_280;
+    let principal: i128 = 10_000;
+    let expected_interest = principal * (original_fixed_rate as i128) * elapsed / (10_000 * term);
+    let actual_interest = loan_a_after_rate_change.accrued_interest;
+    // Allow ±1 for integer rounding.
+    assert!(
+        (actual_interest - expected_interest).abs() <= 1,
+        "Interest accrued ({}) should match rate frozen at origination (expected ~{}), not new rate",
+        actual_interest, expected_interest
+    );
+
+    // ── 4. A new loan approved after the rate change uses the new rate ──
+    let borrower_b = Address::generate(&env);
+    nft_client.mint(
+        &borrower_b,
+        &600,
+        &soroban_sdk::BytesN::from_array(&env, &[2u8; 32]),
+        &String::from_str(&env, "ipfs://QmB"),
+        &create_test_commitment(&env, 2),
+        &None,
+    );
+    let loan_id_b = manager.request_loan(&borrower_b, &5_000, &17280);
+    manager.approve_loan(&loan_id_b);
+    let loan_b = manager.get_loan(&loan_id_b);
+    assert_eq!(
+        loan_b.fixed_rate_bps, new_rate_bps,
+        "New loan's fixed_rate_bps must reflect the new global rate"
+    );
+
+    // ── 5. Money conformance: interest amounts are in exact integer units ──
+    // Accrue on loan_b for the same period.
+    env.ledger().set_sequence_number(3000);
+    let loan_b_later = manager.get_loan(&loan_id_b);
+    // Interest must be non-negative and exact integer (no floats).
+    assert!(loan_b_later.accrued_interest >= 0);
+
+    // Cleanup: return borrower_a's funds so the test balance is consistent.
+    token_client.balance(&borrower_a); // just ensure no panic reading balance
+}
+
+/// Verifies that `fixed_rate_bps` on a just-approved loan equals
+/// `interest_rate_bps` and survives a repayment cycle.
+#[test]
+fn test_fixed_rate_bps_set_at_approval_and_persists_through_repayment() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (manager, nft_client, pool_client, token_id, _admin) = setup_test(&env);
+    let stellar_token = StellarAssetClient::new(&env, &token_id);
+    stellar_token.mint(&pool_client, &50_000);
+
+    let borrower = Address::generate(&env);
+    nft_client.mint(
+        &borrower,
+        &650,
+        &soroban_sdk::BytesN::from_array(&env, &[3u8; 32]),
+        &String::from_str(&env, "ipfs://QmC"),
+        &create_test_commitment(&env, 3),
+        &None,
+    );
+
+    env.ledger().set_sequence_number(500);
+    let loan_id = manager.request_loan(&borrower, &5_000, &17280);
+
+    // Before approval: fixed_rate_bps is 0 (not yet finalised).
+    let pending_loan = manager.get_loan(&loan_id);
+    assert_eq!(pending_loan.fixed_rate_bps, 0,
+        "fixed_rate_bps must be 0 for a Pending loan");
+
+    manager.approve_loan(&loan_id);
+    let approved_loan = manager.get_loan(&loan_id);
+
+    // After approval: fixed_rate_bps equals interest_rate_bps.
+    assert_eq!(
+        approved_loan.fixed_rate_bps,
+        approved_loan.interest_rate_bps,
+        "fixed_rate_bps must equal interest_rate_bps at approval"
+    );
+    assert!(approved_loan.fixed_rate_bps > 0,
+        "approved fixed_rate_bps must be non-zero");
+
+    // Partial repayment does not change the fixed rate.
+    env.ledger().set_sequence_number(600);
+    let token_client = soroban_sdk::token::Client::new(&env, &token_id);
+    let balance = token_client.balance(&borrower);
+    if balance >= 100 {
+        manager.repay(&borrower, &loan_id, &100);
+        let after_repay = manager.get_loan(&loan_id);
+        assert_eq!(
+            after_repay.fixed_rate_bps,
+            approved_loan.fixed_rate_bps,
+            "fixed_rate_bps must not change on repayment"
+        );
+    }
 }

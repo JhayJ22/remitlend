@@ -156,3 +156,94 @@ Covers: canonicalize determinism, digest sensitivity, HMAC column sensitivity
 propagation, `getEvidence` found/404, `findEvidence` most-recent, `listEvidence`
 filters+cursor+limit-cap, `verifyEvidence` round-trip, and a disclosure-guarantee
 test confirming no raw payload appears in INSERT parameters.
+
+---
+
+## Month-end close and reconciliation reports (issue #735)
+
+Month-end close reports are **derived, signed, and rerunnable** artifacts built
+on top of the provenance rows above. They never mutate source-of-truth balances;
+they freeze an input cutoff and explain every adjustment and unresolved
+discrepancy so the same checkpoint reproduces identical balances.
+
+### Supported report states
+
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `draft` | Report generated for a cutoff, not yet signed | → `signed`, `voided` |
+| `signed` | HMAC-signed, immutable snapshot of balances and adjustments | → `superseded` |
+| `superseded` | Replaced by a newer signed report for the same period | terminal |
+| `voided` | Abandoned before signing; no financial effect | terminal |
+
+Only `signed` reports are authoritative for reconciliation. Regenerating a
+report for the same `(period, cutoff_checkpoint)` must reproduce byte-identical
+balances; a mismatch is a hard failure, not a silent overwrite.
+
+### Input cutoff constraints
+
+- A report freezes `cutoff_at` (UTC timestamp) and `cutoff_checkpoint`
+  (ledger/sequence watermark). Both are required and immutable once signed.
+- Inputs are the provenance rows with `ingested_at <= cutoff_at` and
+  `verification_result IN ('verified','provisional')`.
+
+---
+
+## Borrower document vault with scoped sharing (issue #671)
+
+Borrowers control a private vault of supporting documents (income proof,
+identity, collateral, etc.). Documents are classified, replaceable, and shared
+only through purpose-specific consent and short-lived access grants. Every
+grant lifecycle event is recorded in an auditable access history.
+
+### Supported document states
+
+| State | Meaning | Allowed transitions |
+|---|---|---|
+| `uploaded` | Stored, awaiting classification | → `classified`, `revoked` |
+| `classified` | Tagged with a document type and purpose | → `replaced`, `revoked` |
+| `replaced` | Superseded by a newer version; retained for audit | terminal |
+| `revoked` | Borrower withdrew the document; no further access | terminal |
+
+Replacing a document creates a new version and marks the prior version
+`replaced`; it never mutates the original bytes. Revoking is terminal and
+immediately invalidates any outstanding grants for that document.
+
+### Input constraints
+
+- Document type must be one of the supported classifications; unknown types
+  are rejected with a validation error and no partial write.
+- Uploads are bounded by size and MIME allow-list; oversized or disallowed
+  files are rejected before persistence.
+- A replacement must reference an existing, non-revoked document owned by the
+  same borrower; stale or cross-borrower replacements are rejected.
+- Financial amounts referenced in document metadata are stored as exact
+  integer minor units, never floats.
+
+### Consent and short-lived access grants
+
+- Sharing requires an explicit, purpose-specific consent record naming the
+  document, the recipient (lender/reviewer), and the stated purpose.
+- Each consent issues a short-lived access grant with an expiry; grants are
+  single-purpose and cannot be widened after issuance.
+- Expired, revoked, or mismatched-purpose grants are rejected without side
+  effects. Grant issuance and revocation are idempotent on their request key.
+
+### Auditable access history
+
+Every access and grant lifecycle event (grant issued, grant used, grant
+expired, grant revoked, document replaced, document revoked) is appended to an
+immutable access-history log bound to the document and borrower. History rows
+are append-only and never store raw document bytes.
+
+### Failure behavior
+
+Invalid, stale, or unauthorized actions (wrong borrower, expired grant,
+revoked document, unknown classification) are rejected atomically: no partial
+state change and no financial side effect. Dependency failures (storage or
+history write) roll back the whole operation.
+
+### Compatibility and migration
+
+New vault tables and the access-history log are additive; existing provenance
+rows and reconciliation reports are unaffected. The migration is reversible
+via `down`, and no existing public schema is altered.

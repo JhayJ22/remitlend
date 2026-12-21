@@ -1,0 +1,16 @@
+source_contract_version,3
+storage_schema_version,1
+omitted_fields,extension_count|term_ledgers
+loan.amount,500
+loan.collateral_amount,125
+loan.principal_paid,100
+loan.interest_paid,15
+loan.accrued_interest,20
+loan.late_fee_paid,3
+loan.accrued_late_fee,7
+loan.interest_rate_bps,1200
+loan.due_date,1000000
+loan.last_interest_ledger,42
+loan.last_late_fee_ledger,43
+loan.status,Approved
+loan.interest_residual,99

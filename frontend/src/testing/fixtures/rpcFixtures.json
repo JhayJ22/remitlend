@@ -1,0 +1,117 @@
+{
+  "getHealth": {
+    "status": "healthy",
+    "oldestLedger": 1000,
+    "latestLedger": 1050,
+    "ledgerRetentionWindow": 17280
+  },
+  "getLatestLedger": {
+    "id": "0000000000000000000000000000000000000000000000000000000000001050",
+    "sequence": 1050,
+    "protocolVersion": "22",
+    "closeTime": "1767225600",
+    "headerXdr": "",
+    "metadataXdr": ""
+  },
+  "getNetwork": {
+    "friendbotUrl": "https://friendbot.stellar.org/",
+    "passphrase": "Test SDF Network ; September 2015",
+    "protocolVersion": "22"
+  },
+  "getVersionInfo": {
+    "version": "22.0.0",
+    "commitHash": "0000000000000000000000000000000000000000",
+    "buildTimestamp": "2026-01-01T00:00:00Z",
+    "captiveCoreVersion": "v22.0.0",
+    "protocolVersion": 22
+  },
+  "getFeeStats": {
+    "sorobanInclusionFee": {
+      "max": "100",
+      "min": "100",
+      "mode": "100",
+      "p10": "100",
+      "p20": "100",
+      "p30": "100",
+      "p40": "100",
+      "p50": "100",
+      "p60": "100",
+      "p70": "100",
+      "p80": "100",
+      "p90": "100",
+      "p95": "100",
+      "p99": "100",
+      "transactionCount": "1",
+      "ledgerCount": 1
+    },
+    "inclusionFee": {
+      "max": "100",
+      "min": "100",
+      "mode": "100",
+      "p10": "100",
+      "p20": "100",
+      "p30": "100",
+      "p40": "100",
+      "p50": "100",
+      "p60": "100",
+      "p70": "100",
+      "p80": "100",
+      "p90": "100",
+      "p95": "100",
+      "p99": "100",
+      "transactionCount": "1",
+      "ledgerCount": 1
+    },
+    "latestLedger": 1050
+  },
+  "getAccount": {
+    "sequence": "1000"
+  },
+  "getLedgerEntries": {
+    "entries": [],
+    "latestLedger": 1050
+  },
+  "simulateTransaction": {
+    "id": "sim-deterministic-1050",
+    "latestLedger": 1050,
+    "minResourceFee": "1000",
+    "transactionData": "",
+    "events": [],
+    "results": [
+      {
+        "auth": [],
+        "xdr": "AAAA"
+      }
+    ],
+    "stateChanges": []
+  },
+  "sendTransaction": {
+    "status": "PENDING",
+    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "latestLedger": 1050,
+    "latestLedgerCloseTime": "1767225600"
+  },
+  "getTransaction": {
+    "status": "SUCCESS",
+    "txHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "latestLedger": 1051,
+    "latestLedgerCloseTime": 1767225605,
+    "oldestLedger": 1000,
+    "oldestLedgerCloseTime": 1767220000,
+    "ledger": 1051,
+    "createdAt": 1767225605,
+    "applicationOrder": 1,
+    "feeBump": false,
+    "envelopeXdr": "",
+    "resultXdr": "",
+    "resultMetaXdr": ""
+  },
+  "getEvents": {
+    "events": [],
+    "cursor": "1050-0",
+    "latestLedger": 1050,
+    "oldestLedger": 1000,
+    "latestLedgerCloseTime": "1767225600",
+    "oldestLedgerCloseTime": "1767220000"
+  }
+}

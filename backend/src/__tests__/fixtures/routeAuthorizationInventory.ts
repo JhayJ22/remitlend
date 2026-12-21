@@ -136,6 +136,22 @@ export const ROUTE_INVENTORY: Record<string, InventoryEntry> = {
     roles: B,
     ownership: 'sender-record',
   },
+  'remittanceRoutes.ts POST /quotes': {
+    mount: '/api/remittances',
+    roles: B,
+    ownership: 'self',
+  },
+  'remittanceRoutes.ts GET /quotes/:quoteId': {
+    mount: '/api/remittances',
+    roles: B,
+    ownership: 'none',
+    exempt: 'quote lookup by UUID; does not expose user PII',
+  },
+  'remittanceRoutes.ts POST /:id/payout/failover': {
+    mount: '/api/remittances',
+    roles: B,
+    ownership: 'sender-record',
+  },
 
   // Notifications / profile
   'notificationsRoutes.ts GET /': { mount: '/api/notifications', roles: ALL, ownership: 'self' },
