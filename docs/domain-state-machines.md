@@ -80,14 +80,26 @@ stateDiagram-v2
     Pending --> Rejected: reject_loan()
     Pending --> Cancelled: cancel_loan()
     Approved --> Approved: repay() (partial)
+    Approved --> Approved: deposit_collateral()
+    Approved --> Approved: extend_loan()
+    Approved --> Approved: refinance_loan()
     Approved --> Repaid: repay() (full amount)
+    Approved --> Defaulted: check_default() after due date
     Approved --> Defaulted: check_defaults() after due date
-    Defaulted --> Liquidated: liquidate()
+    Approved --> Liquidated: liquidate()
+    Repaid --> Repaid: release_collateral()
+    Defaulted --> Defaulted: check_default() (idempotent)
     Repaid --> [*]
     Rejected --> [*]
     Cancelled --> [*]
     Liquidated --> [*]
 ```
+
+The machine-readable form of these transitions lives in
+`contracts/loan_manager/src/formal_verification.rs` (`LOAN_TRANSITIONS`).
+`cargo test -p loan_manager formal_verification` fails if the table and this
+diagram ever disagree, and the transition matrix test executes every
+`(state, entry_point)` pair against the deployed contract logic.
 
 ### Transition contract
 
@@ -97,9 +109,16 @@ stateDiagram-v2
 | `Pending → Approved` | `approve_loan` | `admin.require_auth()` | Tokens transferred pool → borrower, `LoanApproved` emitted | Reverts: stays `Pending`, no transfer |
 | `Pending → Rejected` | `reject_loan` | `admin.require_auth()` | Reason stored, `LoanRejected` emitted | Reverts: stays `Pending` |
 | `Pending → Cancelled` | `cancel_loan` | `borrower.require_auth()` | `LoanCancelled` emitted | Reverts: stays `Pending` |
-| `Approved → Repaid` | `repay` (full) | `borrower.require_auth()` | Cross-contract score update, `LoanRepaid` emitted | Reverts: prior repayments preserved, stays `Approved` |
-| `Approved → Defaulted` | `check_defaults` | permissionless after due date | `LoanDefaulted` emitted, score penalty applied | Reverts: stays `Approved` until a successful call. Idempotent: `check_default` on an already-`Defaulted` loan returns `Ok` with no side effects (keeper retries) |
-| `Defaulted → Liquidated` | `liquidate` | `admin.require_auth()` | Collateral seized, `CollateralLiquidated` emitted | Reverts: stays `Defaulted` |
+| `Approved → Approved` | `repay` (partial) | `borrower.require_auth()` | Debt reduced, principal paid advances, `LoanRepaid` emitted | Reverts: no balance changes, stays `Approved` |
+| `Approved → Approved` | `deposit_collateral` | `borrower` token auth via transfer | Collateral recorded on the loan and held by the manager | Reverts: stays `Approved`, no transfer |
+| `Approved → Approved` | `extend_loan` | `borrower.require_auth()` | Due date extended, extension fee charged, `LoanExtended` emitted | Reverts: stays `Approved` |
+| `Approved → Approved` | `refinance_loan` | borrower + `admin.require_auth()` | Principal/rate/term reset, outstanding adjusted, `LoanRefinanced` emitted | Reverts: stays `Approved` |
+| `Approved → Repaid` | `repay` (full) | `borrower.require_auth()` | Cross-contract score update, collateral released, `LoanRepaid` emitted | Reverts: prior repayments preserved, stays `Approved` |
+| `Approved → Defaulted` | `check_default` | `admin.require_auth()` after due date + default window | `LoanDefaulted` emitted, score penalty applied, collateral seized | Reverts: stays `Approved` until a successful call |
+| `Approved → Defaulted` | `check_defaults` (batch) | `admin.require_auth()` after due date + default window | Defaults every eligible loan in the batch, `LoanDefaulted` emitted per loan | Skips ineligible loans (`Ok(0)`); stays `Approved` |
+| `Approved → Liquidated` | `liquidate` | `liquidator.require_auth()` | Collateral seized, debt recovered, `LoanLiquidated` emitted | Reverts: stays `Approved` when collateral ratio is healthy |
+| `Defaulted → Defaulted` | `check_default` (idempotent) | `admin.require_auth()` | No-op `Ok`, no side effects (keeper retries) | Returns `Ok` without changing state |
+| `Repaid → Repaid` | `release_collateral` | permissionless | Residual collateral released to the borrower | `Ok` no-op when no collateral remains |
 
 > Partial repayments leave the loan in `Approved`. Only a repayment that clears
 > the outstanding balance — principal plus accrued interest — moves a loan to
@@ -269,6 +288,27 @@ rejects the blocked operation instead.
 pool's global `is_paused()`, not the per-operation bits.
 
 ---
+
+## Remittance records, notifications, and disputes
+
+**Sources of truth:** `backend/migrations/1779000000009_create-remittances-table.js`,
+`backend/migrations/1783000000013_notifications-add-status.js`, and
+`backend/src/services/disputeStateMachine.ts`.
+
+| Object | States | Notes |
+| --- | --- | --- |
+| Remittance (`remittances.status`) | `pending`, `processing`, `completed`, `failed` | `completed` and `failed` are terminal; each transition is written with an audit event. |
+| Notification (`notifications.status`) | `unread`, `read`, `archived` | `archived` is terminal; marking as read is idempotent. |
+| Dispute | `open`, `under_review`, `resolved`, `dismissed` | `under_review` is entered from `open`; `resolved` and `dismissed` are terminal and write an audit record. |
+
+## Observability trace context
+
+Trace context propagation points: the wallet client
+`frontend/src/app/lib/traceContext.ts` sends W3C `traceparent`/`tracestate` headers;
+the API middleware `backend/src/middleware/traceContext.ts` extracts or generates
+them and records `trace_context_requests_total{source="invalid"}` for invalid
+headers. Chain confirmation latency and outcomes are recorded with
+`chain_confirmation_total` and `chain_confirmation_duration_seconds`.
 
 ## Cross-layer invariants
 

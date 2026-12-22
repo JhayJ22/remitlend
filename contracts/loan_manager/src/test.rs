@@ -1,5 +1,8 @@
-use crate::{DataKey, Loan, LoanError, LoanManager, LoanManagerClient, LoanStatus};
 use crate::events::{LoanLifecycleEventV1, LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION};
+use crate::{
+    DataKey, Loan, LoanError, LoanManager, LoanManagerClient, LoanStatus,
+    MAX_LOAN_SNAPSHOT_PAGE_SIZE,
+};
 use lending_pool::{LendingPool, LendingPoolClient};
 use remittance_nft::{RemittanceNFT, RemittanceNFTClient};
 use soroban_sdk::testutils::{Events, Ledger as _};
@@ -7,6 +10,7 @@ use soroban_sdk::token::{Client as TokenClient, StellarAssetClient};
 use soroban_sdk::{
     contract, contractimpl, testutils::Address as _, Address, BytesN, Env, FromVal, String,
 };
+use std::vec::Vec;
 
 #[path = "../test_fixtures/loan_manager_v3_schema_v1.rs"]
 mod loan_manager_v3_schema_v1;
@@ -150,10 +154,15 @@ fn test_loan_lifecycle_event_v1_matches_committed_state_and_omits_failures() {
         soroban_sdk::Symbol::from_val(&env, &request_event.1.get(0).unwrap()),
         soroban_sdk::Symbol::new(&env, "LoanLifecycleV1")
     );
-    let request_payload =
-        LoanLifecycleEventV1::from_val(&env, &request_event.2).expect("lifecycle event payload");
-    assert_eq!(request_payload.schema_version, LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION);
-    assert_eq!(request_payload.action, soroban_sdk::Symbol::new(&env, "requested"));
+    let request_payload = LoanLifecycleEventV1::from_val(&env, &request_event.2);
+    assert_eq!(
+        request_payload.schema_version,
+        LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        request_payload.action,
+        soroban_sdk::Symbol::new(&env, "requested")
+    );
     assert_eq!(request_payload.loan_id, loan_id);
     assert_eq!(request_payload.borrower, borrower);
     assert_eq!(request_payload.status, LoanStatus::Pending);
@@ -170,10 +179,12 @@ fn test_loan_lifecycle_event_v1_matches_committed_state_and_omits_failures() {
 
     let events = env.events().all();
     let repayment_event = events.get(events.len() - 1).unwrap();
-    let repayment =
-        LoanLifecycleEventV1::from_val(&env, &repayment_event.2).expect("lifecycle event payload");
+    let repayment = LoanLifecycleEventV1::from_val(&env, &repayment_event.2);
     let loan = manager.get_loan(&loan_id);
-    assert_eq!(repayment.schema_version, LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION);
+    assert_eq!(
+        repayment.schema_version,
+        LOAN_LIFECYCLE_EVENT_SCHEMA_VERSION
+    );
     assert_eq!(repayment.action, soroban_sdk::Symbol::new(&env, "repaid"));
     assert_eq!(repayment.status, loan.status);
     assert_eq!(repayment.principal_paid, loan.principal_paid);
@@ -199,13 +210,19 @@ fn test_loan_storage_mutators_publish_versioned_lifecycle_events() {
     ];
 
     for (index, start) in method_starts.iter().enumerate() {
-        let end = method_starts.get(index + 1).copied().unwrap_or(source.len());
+        let end = method_starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(source.len());
         let method = &source[*start..end];
         let name = method
             .strip_prefix("    pub fn ")
             .and_then(|signature| signature.split('(').next())
             .expect("public contract method name");
-        if loan_write_markers.iter().any(|marker| method.contains(marker)) {
+        if loan_write_markers
+            .iter()
+            .any(|marker| method.contains(marker))
+        {
             assert!(
                 method.contains("events::loan_lifecycle_v1"),
                 "{name} mutates loan state without a versioned lifecycle event"
@@ -4023,7 +4040,7 @@ fn test_lazy_migration_reads_legacy_loan_and_reports_storage_version() {
     );
     assert_eq!(
         loan_manager_v3_schema_v1::omitted_fields(),
-        vec!["extension_count", "term_ledgers"]
+        std::vec!["extension_count", "term_ledgers"]
     );
     let legacy = loan_manager_v3_schema_v1::archived_loan(borrower.clone());
     env.as_contract(&manager.address, || {
@@ -4051,7 +4068,10 @@ fn test_lazy_migration_reads_legacy_loan_and_reports_storage_version() {
     let migrated_after_upgrade = manager.get_loan(&77);
     assert_eq!(migrated_after_upgrade.borrower, borrower);
     assert_eq!(migrated_after_upgrade.collateral_amount, 125);
-    assert_eq!(migrated_after_upgrade.term_ledgers, LEGACY_DEFAULT_TERM_LEDGERS);
+    assert_eq!(
+        migrated_after_upgrade.term_ledgers,
+        LEGACY_DEFAULT_TERM_LEDGERS
+    );
     assert_eq!(migrated_after_upgrade.fixed_rate_bps, 0);
 }
 
@@ -4220,9 +4240,15 @@ fn test_rate_change_does_not_affect_existing_loans() {
 
     let loan_a_at_approval = manager.get_loan(&loan_id_a);
     // fixed_rate_bps is snapshotted at approval.
-    assert_eq!(loan_a_at_approval.fixed_rate_bps, loan_a_at_approval.interest_rate_bps);
+    assert_eq!(
+        loan_a_at_approval.fixed_rate_bps,
+        loan_a_at_approval.interest_rate_bps
+    );
     let original_fixed_rate = loan_a_at_approval.fixed_rate_bps;
-    assert!(original_fixed_rate > 0, "fixed_rate_bps must be non-zero after approval");
+    assert!(
+        original_fixed_rate > 0,
+        "fixed_rate_bps must be non-zero after approval"
+    );
 
     // ── 2. Admin changes the global interest rate ──
     // The timelock applies in production; in tests mock_all_auths bypasses it.
@@ -4239,8 +4265,10 @@ fn test_rate_change_does_not_affect_existing_loans() {
     let loan_a_after_rate_change = manager.get_loan(&loan_id_a);
 
     // The fixed_rate_bps on the loan is unchanged — rate change is non-retroactive.
-    assert_eq!(loan_a_after_rate_change.fixed_rate_bps, original_fixed_rate,
-        "fixed_rate_bps must not change when the global rate is updated");
+    assert_eq!(
+        loan_a_after_rate_change.fixed_rate_bps, original_fixed_rate,
+        "fixed_rate_bps must not change when the global rate is updated"
+    );
 
     // Interest accrual uses the original frozen rate, not the new one.
     // Verify by computing expected interest at the original rate.
@@ -4311,20 +4339,23 @@ fn test_fixed_rate_bps_set_at_approval_and_persists_through_repayment() {
 
     // Before approval: fixed_rate_bps is 0 (not yet finalised).
     let pending_loan = manager.get_loan(&loan_id);
-    assert_eq!(pending_loan.fixed_rate_bps, 0,
-        "fixed_rate_bps must be 0 for a Pending loan");
+    assert_eq!(
+        pending_loan.fixed_rate_bps, 0,
+        "fixed_rate_bps must be 0 for a Pending loan"
+    );
 
     manager.approve_loan(&loan_id);
     let approved_loan = manager.get_loan(&loan_id);
 
     // After approval: fixed_rate_bps equals interest_rate_bps.
     assert_eq!(
-        approved_loan.fixed_rate_bps,
-        approved_loan.interest_rate_bps,
+        approved_loan.fixed_rate_bps, approved_loan.interest_rate_bps,
         "fixed_rate_bps must equal interest_rate_bps at approval"
     );
-    assert!(approved_loan.fixed_rate_bps > 0,
-        "approved fixed_rate_bps must be non-zero");
+    assert!(
+        approved_loan.fixed_rate_bps > 0,
+        "approved fixed_rate_bps must be non-zero"
+    );
 
     // Partial repayment does not change the fixed rate.
     env.ledger().set_sequence_number(600);
@@ -4334,8 +4365,7 @@ fn test_fixed_rate_bps_set_at_approval_and_persists_through_repayment() {
         manager.repay(&borrower, &loan_id, &100);
         let after_repay = manager.get_loan(&loan_id);
         assert_eq!(
-            after_repay.fixed_rate_bps,
-            approved_loan.fixed_rate_bps,
+            after_repay.fixed_rate_bps, approved_loan.fixed_rate_bps,
             "fixed_rate_bps must not change on repayment"
         );
     }

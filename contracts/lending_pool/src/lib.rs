@@ -535,11 +535,10 @@ impl LendingPool {
     /// Checks if `distributor` is authorized to distribute yield for `token`.
     fn is_yield_distributor_authorized(env: &Env, token: &Address, distributor: &Address) -> bool {
         let key = DataKey::YieldDistributorsSet(token.clone());
-        let distributors: Option<soroban_sdk::Vec<Address>> =
-            env.storage().instance().get(&key);
+        let distributors: Option<soroban_sdk::Vec<Address>> = env.storage().instance().get(&key);
         if let Some(dists) = distributors {
             for d in dists.iter() {
-                if d == distributor {
+                if &d == distributor {
                     return true;
                 }
             }
@@ -588,7 +587,10 @@ impl LendingPool {
         Self::bump_instance_ttl(env);
         env.storage()
             .instance()
-            .get(&DataKey::DistributorCumulativeYield(distributor.clone(), token.clone()))
+            .get(&DataKey::DistributorCumulativeYield(
+                distributor.clone(),
+                token.clone(),
+            ))
             .unwrap_or(0)
     }
 
@@ -599,9 +601,10 @@ impl LendingPool {
         token: &Address,
         value: i128,
     ) {
-        env.storage()
-            .instance()
-            .set(&DataKey::DistributorCumulativeYield(distributor.clone(), token.clone()), &value);
+        env.storage().instance().set(
+            &DataKey::DistributorCumulativeYield(distributor.clone(), token.clone()),
+            &value,
+        );
     }
 
     /// Determines authorization path for yield distribution and validates limits.
@@ -657,11 +660,12 @@ impl LendingPool {
             false
         };
 
-        let mut current_cumulative = if should_reset {
+        let current_cumulative = if should_reset {
             // Period elapsed: reset cumulative to 0
-            env.storage()
-                .instance()
-                .set(&DataKey::YieldDistributionPeriodReset(token.clone()), &current_ledger);
+            env.storage().instance().set(
+                &DataKey::YieldDistributionPeriodReset(token.clone()),
+                &current_ledger,
+            );
             0i128
         } else {
             Self::distributor_cumulative_yield(env, distributor, token)
@@ -727,10 +731,10 @@ impl LendingPool {
         is_withdrawal: bool,
     ) -> Result<(), PoolError> {
         let new_managed = Self::total_managed_assets(env, token);
-        let new_shares  = Self::total_shares(env, token);
-        let total_deps  = Self::total_deposits(env, token);
+        let new_shares = Self::total_shares(env, token);
+        let total_deps = Self::total_deposits(env, token);
         let outstanding = Self::read_total_outstanding(env, token);
-        let pool_bal    = Self::read_pool_balance(env, token);
+        let pool_bal = Self::read_pool_balance(env, token);
 
         let v = Self::VIRTUAL_SHARES; // same constant used for shares and assets
 
@@ -1016,11 +1020,7 @@ impl LendingPool {
     /// Must be in `1..=10_000`. Setting to 10_000 (100%) effectively disables
     /// the ceiling. Changes to this value should go through the loan_manager
     /// timelock before this setter is called (#740).
-    pub fn set_max_utilization_bps(
-        env: Env,
-        token: Address,
-        bps: u32,
-    ) -> Result<(), PoolError> {
+    pub fn set_max_utilization_bps(env: Env, token: Address, bps: u32) -> Result<(), PoolError> {
         Self::admin(&env).require_auth();
         if bps == 0 || bps > Self::MAX_UTILIZATION_BPS_CEIL {
             return Err(PoolError::InvalidAmount);
@@ -1147,10 +1147,7 @@ impl LendingPool {
     }
 
     /// Returns `(per_distribution_limit, cumulative_limit, period_ledgers)` for `token`.
-    pub fn get_yield_limits(
-        env: Env,
-        token: Address,
-    ) -> (i128, i128, u32) {
+    pub fn get_yield_limits(env: Env, token: Address) -> (i128, i128, u32) {
         (
             Self::per_distribution_yield_limit(&env, &token),
             Self::cumulative_yield_limit(&env, &token),
@@ -1435,7 +1432,7 @@ impl LendingPool {
 
         // Check if already authorized
         for d in distributors.iter() {
-            if d == &distributor {
+            if d == distributor {
                 return Ok(()); // Already authorized, idempotent
             }
         }
@@ -1464,7 +1461,7 @@ impl LendingPool {
         }
 
         let key = DataKey::YieldDistributorsSet(token.clone());
-        let mut distributors: soroban_sdk::Vec<Address> = env
+        let distributors: soroban_sdk::Vec<Address> = env
             .storage()
             .instance()
             .get(&key)
@@ -1474,7 +1471,7 @@ impl LendingPool {
         let mut found = false;
         let mut new_distributors = soroban_sdk::Vec::new(&env);
         for d in distributors.iter() {
-            if d != &distributor {
+            if d != distributor {
                 new_distributors.push_back(d);
             } else {
                 found = true;
@@ -1564,15 +1561,17 @@ impl LendingPool {
             return Err(PoolError::InvalidAmount);
         }
 
-        env.storage()
-            .instance()
-            .set(&DataKey::YieldDistributionPeriod(token.clone()), &period_ledgers);
+        env.storage().instance().set(
+            &DataKey::YieldDistributionPeriod(token.clone()),
+            &period_ledgers,
+        );
 
         // Initialize or reset the period reset timestamp
         let current_ledger = env.ledger().sequence();
-        env.storage()
-            .instance()
-            .set(&DataKey::YieldDistributionPeriodReset(token.clone()), &current_ledger);
+        env.storage().instance().set(
+            &DataKey::YieldDistributionPeriodReset(token.clone()),
+            &current_ledger,
+        );
 
         yield_distribution_period_updated(&env, token, period_ledgers);
         Ok(())

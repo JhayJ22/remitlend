@@ -184,6 +184,7 @@ pub fn collateral_released(env: &Env, borrower: Address, loan_id: u32) {
     env.events().publish(topics, ());
 }
 
+#[allow(dead_code)]
 pub fn late_fee_rate_updated(env: &Env, admin: Address, old_rate: u32, new_rate: u32) {
     let topics = (Symbol::new(env, "LateFeeRateUpdated"), admin);
     env.events().publish(topics, (old_rate, new_rate));

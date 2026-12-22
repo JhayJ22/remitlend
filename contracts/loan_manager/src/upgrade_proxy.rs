@@ -7,8 +7,7 @@
 /// - Prevents immediate unvetted contract changes
 /// - Emits UpgradeScheduled and UpgradeExecuted events
 /// - Supports data migration between versions
-
-use soroban_sdk::{contracttype, symbol_short, Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{contracttype, symbol_short, Address, Bytes, BytesN, Env};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,7 +25,7 @@ pub struct ScheduledUpgrade {
     pub wasm_hash: BytesN<32>,
     pub scheduled_at: u32,
     pub scheduled_by: Address,
-    pub migration_data: Option<Vec<u8>>,
+    pub migration_data: Option<Bytes>,
 }
 
 pub struct UpgradeProxy;
@@ -37,20 +36,15 @@ impl UpgradeProxy {
 
     /// Initialize the upgrade proxy with an admin
     pub fn initialize(env: &Env, admin: &Address) {
-        if env
-            .storage()
-            .instance()
-            .has(&UpgradeProxyKey::Admin)
-        {
+        if env.storage().instance().has(&UpgradeProxyKey::Admin) {
             panic!("Upgrade proxy already initialized");
         }
 
-        env.storage()
-            .instance()
-            .set(&UpgradeProxyKey::Admin, admin);
-        env.storage()
-            .instance()
-            .set(&UpgradeProxyKey::UpgradeDelay, &Self::DEFAULT_UPGRADE_DELAY_LEDGERS);
+        env.storage().instance().set(&UpgradeProxyKey::Admin, admin);
+        env.storage().instance().set(
+            &UpgradeProxyKey::UpgradeDelay,
+            &Self::DEFAULT_UPGRADE_DELAY_LEDGERS,
+        );
     }
 
     /// Schedule a contract upgrade with timelock
@@ -58,7 +52,7 @@ impl UpgradeProxy {
     pub fn schedule_upgrade(
         env: &Env,
         wasm_hash: &BytesN<32>,
-        migration_data: Option<Vec<u8>>,
+        migration_data: Option<Bytes>,
     ) -> u32 {
         let admin: Address = env
             .storage()
@@ -146,11 +140,7 @@ impl UpgradeProxy {
         // Emit UpgradeExecuted event
         env.events().publish(
             (symbol_short!("UPGRADE"),),
-            (
-                symbol_short!("EXEC"),
-                scheduled.wasm_hash,
-                current_ledger,
-            ),
+            (symbol_short!("EXEC"), scheduled.wasm_hash, current_ledger),
         );
 
         old_wasm
@@ -233,8 +223,10 @@ impl UpgradeProxy {
             .instance()
             .set(&UpgradeProxyKey::ProposedAdmin, new_admin);
 
-        env.events()
-            .publish((symbol_short!("ADMIN"),), (symbol_short!("PROP"), new_admin));
+        env.events().publish(
+            (symbol_short!("ADMIN"),),
+            (symbol_short!("PROP"), new_admin),
+        );
     }
 
     /// Accept admin role (must be called by proposed admin)
@@ -253,15 +245,17 @@ impl UpgradeProxy {
             .instance()
             .remove(&UpgradeProxyKey::ProposedAdmin);
 
-        env.events()
-            .publish((symbol_short!("ADMIN"),), (symbol_short!("ACCEPT"), &proposed));
+        env.events().publish(
+            (symbol_short!("ADMIN"),),
+            (symbol_short!("ACCEPT"), &proposed),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::Address as _;
 
     #[test]
     fn test_upgrade_proxy_initialization() {
@@ -341,8 +335,5 @@ mod tests {
         // Verify new admin can schedule upgrades
         let wasm_hash = BytesN::from_array(&env, &[2u8; 32]);
         let _scheduled_at = UpgradeProxy::schedule_upgrade(&env, &wasm_hash, None);
-
-        // Should succeed without errors
-        assert!(true);
     }
 }

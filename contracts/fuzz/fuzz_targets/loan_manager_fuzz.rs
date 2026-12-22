@@ -1,194 +1,222 @@
 #![no_main]
 
+//! Stateful fuzz target for `loan_manager` (issue #746).
+//!
+//! Drives a random sequence of real lifecycle entry points against a fully
+//! initialised contract set and asserts two safety properties after every
+//! step:
+//!
+//!   1. No call may panic the host or leave an inconsistent loan record.
+//!   2. Terminal states (`Repaid`, `Defaulted`, `Liquidated`, `Cancelled`,
+//!      `Rejected`) are final: once a loan reaches one of them, no later
+//!      action in the sequence may change its status to another state or
+//!      re-enter a terminal state.
+
 use arbitrary::Arbitrary;
-use lending_pool::LendingPool;
+use lending_pool::{LendingPool, LendingPoolClient};
 use libfuzzer_sys::fuzz_target;
-use loan_manager::{LoanManager, LoanManagerClient};
+use loan_manager::{LoanManager, LoanManagerClient, LoanStatus};
 use remittance_nft::{RemittanceNFT, RemittanceNFTClient};
-use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{Address, BytesN, Env, IntoVal, Symbol, Val};
+use soroban_sdk::testutils::{Address as _, Ledger as _};
+use soroban_sdk::token::StellarAssetClient;
+use soroban_sdk::{Address, BytesN, Env, String};
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 
-macro_rules! rcall {
-    ($env:expr, $client:expr, $func:expr, ($($arg:expr),*)) => {
-        $env.try_invoke_contract::<Val, Val>(
-            &$client.address,
-            &Symbol::new($env, $func),
-            ($($arg.clone(),)*).into_val($env)
-        )
-    };
+const TERM: u32 = 17_280;
+const STEPS: usize = 8;
+
+#[derive(Arbitrary, Debug)]
+struct FuzzInput {
+    steps: [Step; STEPS],
 }
 
 #[derive(Arbitrary, Debug)]
-enum FuzzAction {
-    RequestLoan {
-        user_id: u8,
-        amount: i128,
-        score: u32,
-    },
-    ApproveLoan {
-        loan_id: u32,
-    },
-    Repay {
-        user_id: u8,
-        amount: i128,
-        initial_score: u32,
-    },
-    MultipleOperations {
-        operations: Vec<LoanOperation>,
-    },
+struct Step {
+    op: u8,
+    loan_idx: u8,
+    amount_seed: u16,
+    extra_seed: u16,
 }
 
-#[derive(Arbitrary, Debug)]
-struct LoanOperation {
-    user_id: u8,
-    amount: i128,
-    score: u32,
-    operation_type: u8, // 0: request, 1: repay
+fn is_terminal(status: &LoanStatus) -> bool {
+    matches!(
+        status,
+        LoanStatus::Repaid
+            | LoanStatus::Defaulted
+            | LoanStatus::Liquidated
+            | LoanStatus::Cancelled
+            | LoanStatus::Rejected
+    )
 }
 
-fuzz_target!(|data: FuzzAction| {
+fn sorted_loan_ids(loans: &HashMap<u32, (Address, LoanStatus)>) -> Vec<u32> {
+    let mut ids: Vec<u32> = loans.keys().copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
+fuzz_target!(|input: FuzzInput| {
     let env = Env::default();
-    env.mock_all_auths();
+    env.mock_all_auths_allowing_non_root_auth();
 
-    // 1. Setup RemittanceNFT
-    let nft_id = env.register(RemittanceNFT, ());
-    let nft_client = RemittanceNFTClient::new(&env, &nft_id);
+    // ── Contract set-up (mirrors the integration test setup) ──────────────
     let admin = Address::generate(&env);
-    nft_client.initialize(&admin);
 
-    // 2. Setup LoanManager. initialize now takes (nft_contract, lending_pool, token, admin).
-    let lending_pool_id = env.register(LendingPool, ());
+    let nft_id = env.register(RemittanceNFT, ());
+    let nft = RemittanceNFTClient::new(&env, &nft_id);
+    nft.initialize(&admin);
+
     let token_admin = Address::generate(&env);
-    let token_contract_id = env.register_stellar_asset_contract_v2(token_admin.clone());
-    let token_id = token_contract_id.address();
-    let loan_manager_id = env.register(LoanManager, ());
-    let loan_manager_client = LoanManagerClient::new(&env, &loan_manager_id);
-    loan_manager_client.initialize(&nft_id, &lending_pool_id, &token_id, &admin);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin);
+    let token = token_contract.address();
 
-    // Authorize LoanManager to update scores in NFT contract
-    nft_client.authorize_minter(&loan_manager_id);
+    let pool_id = env.register(LendingPool, ());
+    let pool = LendingPoolClient::new(&env, &pool_id);
+    pool.initialize(&admin);
 
-    match data {
-        FuzzAction::RequestLoan {
-            user_id,
-            amount,
-            score,
-        } => {
-            let user = Address::generate(&env);
+    // Seed the pool through its deposit entry point so both the token balance
+    // and `total_deposits` accounting exist for utilization checks.
+    let provider = Address::generate(&env);
+    StellarAssetClient::new(&env, &token).mint(&provider, &10_000_000);
+    pool.deposit(&provider, &token, &10_000_000, &0);
 
-            // Skip invalid amounts
-            if amount <= 0 {
-                return;
-            }
+    let manager_id = env.register(LoanManager, ());
+    let manager = LoanManagerClient::new(&env, &manager_id);
+    nft.authorize_minter(&manager_id);
+    manager.initialize(&nft_id, &pool_id, &token, &admin);
+    nft.set_min_repayment_amount(&0);
+    manager.set_min_repayment_amount(&0);
 
-            // Mint NFT for user with specific score
-            let history_hash = BytesN::from_array(&env, &[0u8; 32]);
-            nft_client.mint(
-                &user,
-                &score,
-                &history_hash,
-                &soroban_sdk::String::from_str(&env, "ipfs://test"),
-                &BytesN::from_array(&env, &[0u8; 32]),
-                &None,
-            );
+    // loan_id -> (borrower, last observed status)
+    let mut loans: HashMap<u32, (Address, LoanStatus)> = HashMap::new();
 
-            let result = rcall!(&env, loan_manager_client, "request_loan", (user, amount));
+    for step in input.steps.iter() {
+        // Snapshot every terminal loan before the action so we can assert that
+        // the action never moves it to another state afterwards.
+        let terminal_before: Vec<(u32, LoanStatus)> = loans
+            .iter()
+            .filter(|(_, (_, status))| is_terminal(status))
+            .map(|(id, (_, status))| (*id, status.clone()))
+            .collect();
 
-            if result.is_ok() {
-                // Verify invariants if any (e.g. loan created)
-            } else {
-                // Verify invariant: score should be >= 500 for loan approval
-                if score < 500 {
-                    // This is expected failure
-                }
-            }
-        }
+        // Advance the ledger in bounded increments so the default and
+        // liquidation paths are reachable without expiring storage TTLs.
+        let next_ledger = env.ledger().sequence().saturating_add(2_000);
+        env.ledger().set_sequence_number(next_ledger);
 
-        FuzzAction::ApproveLoan { loan_id } => {
-            let _ = rcall!(&env, loan_manager_client, "approve_loan", (loan_id));
-        }
+        let ids = sorted_loan_ids(&loans);
+        let target = if ids.is_empty() {
+            None
+        } else {
+            Some(ids[(step.loan_idx as usize) % ids.len()])
+        };
 
-        FuzzAction::Repay {
-            user_id,
-            amount,
-            initial_score,
-        } => {
-            let user = Address::generate(&env);
-
-            // Skip invalid amounts
-            if amount <= 0 {
-                return;
-            }
-
-            // Mint NFT for user
-            let history_hash = BytesN::from_array(&env, &[0u8; 32]);
-            nft_client.mint(
-                &user,
-                &initial_score,
-                &history_hash,
-                &soroban_sdk::String::from_str(&env, "ipfs://test"),
-                &BytesN::from_array(&env, &[0u8; 32]),
-                &None,
-            );
-
-            let score_before = nft_client.get_score(&user);
-            let result = rcall!(&env, loan_manager_client, "repay", (user, amount));
-
-            if result.is_ok() {
-                let score_after = nft_client.get_score(&user);
-
-                // Verify invariant: score should be updated (increased by 1 per 100 units)
-                let expected_increase = (amount / 100) as u32;
-                assert_eq!(
-                    score_after,
-                    score_before + expected_increase,
-                    "Score should increase correctly after repayment"
+        match step.op % 11 {
+            0 => {
+                // request_loan: create a fresh funded borrower with a score in
+                // the valid range [500, 850].
+                let borrower = Address::generate(&env);
+                let score = 500u32 + (step.amount_seed as u32 % 351);
+                let history_hash = BytesN::from_array(&env, &[0u8; 32]);
+                nft.mint(
+                    &borrower,
+                    &score,
+                    &history_hash,
+                    &String::from_str(&env, "ipfs://fuzz"),
+                    &BytesN::from_array(&env, &[0u8; 32]),
+                    &None,
                 );
-                assert!(score_after >= 0, "Score should never be negative");
+                StellarAssetClient::new(&env, &token).mint(&borrower, &100_000);
+
+                let amount = 100i128 + (step.amount_seed as i128 % 10_000);
+                if let Ok(loan_id) = manager.try_request_loan(&borrower, &amount, &TERM) {
+                    loans.insert(loan_id, (borrower, LoanStatus::Pending));
+                }
+            }
+            1 => {
+                if let Some(loan_id) = target {
+                    let _ = manager.try_approve_loan(&loan_id);
+                }
+            }
+            2 => {
+                if let Some(loan_id) = target {
+                    let _ = manager.try_reject_loan(&loan_id, &String::from_str(&env, "fuzz"));
+                }
+            }
+            3 => {
+                if let Some(loan_id) = target {
+                    if let Some((borrower, _)) = loans.get(&loan_id) {
+                        let borrower = borrower.clone();
+                        let _ = manager.try_cancel_loan(&borrower, &loan_id);
+                    }
+                }
+            }
+            4 => {
+                if let Some(loan_id) = target {
+                    if let Some((borrower, _)) = loans.get(&loan_id) {
+                        let borrower = borrower.clone();
+                        let amount = 1i128 + (step.amount_seed as i128 % 5_000);
+                        let _ = manager.try_repay(&borrower, &loan_id, &amount);
+                    }
+                }
+            }
+            5 => {
+                if let Some(loan_id) = target {
+                    let _ = manager.try_check_default(&loan_id);
+                }
+            }
+            6 => {
+                if let Some(loan_id) = target {
+                    let liquidator = Address::generate(&env);
+                    let _ = manager.try_liquidate(&liquidator, &loan_id);
+                }
+            }
+            7 => {
+                if let Some(loan_id) = target {
+                    let amount = 1i128 + (step.amount_seed as i128 % 500);
+                    let _ = manager.try_deposit_collateral(&loan_id, &amount);
+                }
+            }
+            8 => {
+                if let Some(loan_id) = target {
+                    if let Some((borrower, _)) = loans.get(&loan_id) {
+                        let borrower = borrower.clone();
+                        let extra = 1u32 + (step.extra_seed as u32 % 1_000);
+                        let _ = manager.try_extend_loan(&borrower, &loan_id, &extra);
+                    }
+                }
+            }
+            9 => {
+                if let Some(loan_id) = target {
+                    let new_amount = 100i128 + (step.amount_seed as i128 % 5_000);
+                    let _ = manager.try_refinance_loan(&loan_id, &new_amount, &TERM);
+                }
+            }
+            _ => {
+                if let Some(loan_id) = target {
+                    let _ = manager.try_release_collateral(&loan_id);
+                }
             }
         }
 
-        FuzzAction::MultipleOperations { operations } => {
-            let mut users = HashMap::new();
+        // Refresh the observed status of every tracked loan.
+        for (loan_id, (_, status)) in loans.iter_mut() {
+            let current = manager.get_loan(loan_id);
+            *status = current.status;
+        }
 
-            for op in operations {
-                let user_addr = users
-                    .entry(op.user_id)
-                    .or_insert_with(|| {
-                        let addr = Address::generate(&env);
-                        let history_hash = BytesN::from_array(&env, &[0u8; 32]);
-                        // Initialize user with some score
-                        nft_client.mint(
-                            &addr,
-                            &op.score,
-                            &history_hash,
-                            &soroban_sdk::String::from_str(&env, "ipfs://test"),
-                            &BytesN::from_array(&env, &[0u8; 32]),
-                            &None,
-                        );
-                        addr
-                    })
-                    .clone();
-
-                match op.operation_type % 2 {
-                    0 if op.amount > 0 => {
-                        // Request loan
-                        let _ = rcall!(
-                            &env,
-                            loan_manager_client,
-                            "request_loan",
-                            (user_addr, op.amount)
-                        );
-                    }
-                    1 if op.amount > 0 => {
-                        // Repay
-                        let _ = rcall!(&env, loan_manager_client, "repay", (user_addr, op.amount));
-                    }
-                    _ => {}
-                }
-            }
+        // Terminal-state finality: a loan that was terminal before this action
+        // must still be in the same terminal state afterwards.
+        for (loan_id, before) in terminal_before {
+            let after = manager.get_loan(&loan_id).status;
+            assert!(
+                is_terminal(&after),
+                "terminal state re-entered: loan {loan_id} left {before:?} for {after:?}"
+            );
+            assert!(
+                after == before,
+                "terminal state changed: loan {loan_id} moved {before:?} -> {after:?}"
+            );
         }
     }
 });
