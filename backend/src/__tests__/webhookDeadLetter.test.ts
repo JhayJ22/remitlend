@@ -10,9 +10,48 @@ jest.unstable_mockModule('../db/connection.js', () => ({
   query: mockQuery,
   getClient: jest.fn(),
   closePool: jest.fn(),
+  withTransaction: jest.fn(),
+}));
+
+class EgressPolicyViolation extends Error {}
+jest.unstable_mockModule('../services/webhookEgress.js', () => ({
+  validateWebhookUrl: jest.fn().mockResolvedValue(undefined),
+  EgressPolicyViolation,
 }));
 
 const { WebhookService, redactFailureSummary } = await import('../services/webhookService.js');
+const {
+  listWebhookDeadLetterQueue,
+  reprocessWebhookDeadLetter,
+  bulkReprocessWebhookDeadLetters,
+} = await import('../controllers/webhookDeadLetterController.js');
+const { webhookDeadLetterReprocessedCounter } = await import('../middleware/metrics.js');
+
+function makeRes() {
+  const res = {
+    statusCode: 200,
+    body: undefined as unknown,
+    status(code: number) {
+      this.statusCode = code;
+      return this;
+    },
+    json(body: unknown) {
+      this.body = body;
+      return this;
+    },
+  };
+  return res;
+}
+
+async function counterValue(webhookId: string, eventType: string): Promise<number> {
+  const metric = await webhookDeadLetterReprocessedCounter.get();
+  return (
+    metric.values.find(
+      (entry) =>
+        entry.labels.webhook_id === webhookId && entry.labels.event_type === eventType,
+    )?.value ?? 0
+  );
+}
 
 describe('webhook dead-letter and re-drive', () => {
   const originalFetch = global.fetch;
@@ -98,5 +137,163 @@ describe('webhook dead-letter and re-drive', () => {
     ];
     expect(a).not.toBeNull();
     expect(b).toBeNull();
+  });
+
+  it('lists dead-lettered webhooks with pagination metadata (#748)', async () => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: 11,
+          subscription_id: 9,
+          event_id: 'evt-11',
+          event_type: 'LoanApproved',
+          attempt_count: 5,
+          delivery_generation: 1,
+          last_status_code: 500,
+          dead_letter_reason: 'Webhook returned status 500',
+          dead_lettered_at: new Date('2026-01-01T00:00:00Z'),
+          last_redriven_at: null,
+          last_redriven_by: null,
+          total_count: '5',
+        },
+      ],
+    });
+
+    const res = makeRes();
+    await listWebhookDeadLetterQueue(
+      { query: { limit: '1', page: '2' } } as unknown as Parameters<
+        typeof listWebhookDeadLetterQueue
+      >[0],
+      res as unknown as Parameters<typeof listWebhookDeadLetterQueue>[1],
+    );
+
+    const [sql, params] = mockQuery.mock.calls[0]!;
+    expect(sql).toContain('COUNT(*) OVER()');
+    expect(sql).toContain('LIMIT $1 OFFSET $2');
+    expect(params).toEqual([1, 1]);
+    const data = (res.body as { data: { items: unknown[]; pagination: Record<string, unknown> } }).data;
+    expect(data.items).toHaveLength(1);
+    expect(data.items[0]).not.toHaveProperty('total_count');
+    expect(data.pagination).toMatchObject({
+      page: 2,
+      limit: 1,
+      offset: 1,
+      total: 5,
+      totalPages: 5,
+      hasNextPage: true,
+      hasPreviousPage: true,
+    });
+  });
+
+  it('reprocesses a single dead-lettered delivery and increments the counter (#748)', async () => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: 7,
+          event_id: 'evt-7',
+          event_type: 'LoanApproved',
+          subscription_id: 9,
+          delivery_generation: 2,
+        },
+      ],
+      rowCount: 1,
+    });
+    const before = await counterValue('9', 'LoanApproved');
+    const res = makeRes();
+    await reprocessWebhookDeadLetter(
+      {
+        params: { id: '7' },
+        user: { publicKey: 'GADMIN' },
+      } as unknown as Parameters<typeof reprocessWebhookDeadLetter>[0],
+      res as unknown as Parameters<typeof reprocessWebhookDeadLetter>[1],
+    );
+
+    expect(res.statusCode).toBe(202);
+    expect(res.body).toEqual({
+      success: true,
+      data: {
+        deliveryId: 7,
+        eventId: 'evt-7',
+        eventType: 'LoanApproved',
+        webhookId: '9',
+        generation: 2,
+      },
+    });
+    const [sql, params] = mockQuery.mock.calls[0]!;
+    expect(sql).toContain('dead_lettered_at IS NOT NULL');
+    expect(sql).toContain('attempt_count = 0');
+    expect(params![0]).toEqual([7]);
+    expect(await counterValue('9', 'LoanApproved')).toBe(before + 1);
+  });
+
+  it('returns 409 when the delivery is not dead-lettered', async () => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    const res = makeRes();
+    await reprocessWebhookDeadLetter(
+      {
+        params: { id: '404' },
+        user: { publicKey: 'GADMIN' },
+      } as unknown as Parameters<typeof reprocessWebhookDeadLetter>[0],
+      res as unknown as Parameters<typeof reprocessWebhookDeadLetter>[1],
+    );
+    expect(res.statusCode).toBe(409);
+  });
+
+  it('bulk-reprocesses up to 100 deliveries and increments the counter per event (#748)', async () => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: 7,
+          event_id: 'evt-7',
+          event_type: 'LoanRepaid',
+          subscription_id: 9,
+          delivery_generation: 2,
+        },
+        {
+          id: 8,
+          event_id: 'evt-8',
+          event_type: 'LoanRepaid',
+          subscription_id: 9,
+          delivery_generation: 1,
+        },
+      ],
+      rowCount: 2,
+    });
+    const before = await counterValue('9', 'LoanRepaid');
+    const res = makeRes();
+    await bulkReprocessWebhookDeadLetters(
+      {
+        body: { ids: [7, 8] },
+        user: { publicKey: 'GADMIN' },
+      } as unknown as Parameters<typeof bulkReprocessWebhookDeadLetters>[0],
+      res as unknown as Parameters<typeof bulkReprocessWebhookDeadLetters>[1],
+    );
+
+    expect(res.statusCode).toBe(202);
+    expect(res.body).toMatchObject({
+      success: true,
+      data: { requested: 2, reprocessed: 2, skipped: 0, notFound: [] },
+    });
+    expect(mockQuery.mock.calls[0]![1]![0]).toEqual([7, 8]);
+    expect(await counterValue('9', 'LoanRepaid')).toBe(before + 2);
+  });
+
+  it('rejects a bulk reprocess with more than 100 ids', async () => {
+    mockQuery.mockReset();
+    const ids = Array.from({ length: 101 }, (_, index) => index + 1);
+    const res = makeRes();
+    await bulkReprocessWebhookDeadLetters(
+      {
+        body: { ids },
+        user: { publicKey: 'GADMIN' },
+      } as unknown as Parameters<typeof bulkReprocessWebhookDeadLetters>[0],
+      res as unknown as Parameters<typeof bulkReprocessWebhookDeadLetters>[1],
+    );
+    expect(res.statusCode).toBe(400);
+    expect(mockQuery).not.toHaveBeenCalled();
   });
 });

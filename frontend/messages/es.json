@@ -206,7 +206,8 @@
   },
   "AdminLayout": {
     "adminArea": "Área de administración",
-    "translationsReview": "Traducciones financieras"
+    "translationsReview": "Traducciones financieras",
+    "webhookDeadLetter": "Webhooks en cola de fallos"
   },
   "AdminDisputes": {
     "eyebrow": "Consola admin",

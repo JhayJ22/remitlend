@@ -206,7 +206,8 @@
   },
   "AdminLayout": {
     "adminArea": "Admin Area",
-    "translationsReview": "Financial translations"
+    "translationsReview": "Financial translations",
+    "webhookDeadLetter": "Webhook dead letters"
   },
   "AdminDisputes": {
     "eyebrow": "Admin Review",

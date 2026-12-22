@@ -197,6 +197,26 @@ const ROUTE_MATRIX: RouteEntry[] = [
     requiresApiKey: true,
     apiKeyScope: 'admin:indexer',
   },
+  // ── Admin — webhook dead-letter reprocessing (#748) ──────────────────────
+  {
+    method: 'get',
+    path: '/api/admin/webhooks/dead-letter',
+    authorizedRole: 'admin',
+    forbiddenRoles: ['borrower', 'lender'],
+  },
+  {
+    method: 'post',
+    path: '/api/admin/webhooks/dead-letter/7/reprocess',
+    authorizedRole: 'admin',
+    forbiddenRoles: ['borrower', 'lender'],
+  },
+  {
+    method: 'post',
+    path: '/api/admin/webhooks/dead-letter/bulk-reprocess',
+    authorizedRole: 'admin',
+    forbiddenRoles: ['borrower', 'lender'],
+    body: { ids: [7, 8] },
+  },
 ];
 
 // ─── helpers ─────────────────────────────────────────────────────────────────

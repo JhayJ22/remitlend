@@ -206,7 +206,8 @@
   },
   "AdminLayout": {
     "adminArea": "Lugar ng Admin",
-    "translationsReview": "Mga pinansyal na pagsasalin"
+    "translationsReview": "Mga pinansyal na pagsasalin",
+    "webhookDeadLetter": "Mga nabigong webhook"
   },
   "AdminDisputes": {
     "eyebrow": "Pagsusuri ng Admin",

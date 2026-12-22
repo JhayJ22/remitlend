@@ -9,12 +9,24 @@ Dead-lettered rows are skipped by the retry processor.
 
 ## Operator API (JWT, `admin` role)
 
-- `GET /admin/webhooks/dead-letters?limit=50` lists dead-lettered deliveries (no payload, no URL).
-- `POST /admin/webhooks/deliveries/:deliveryId/redrive` re-queues one delivery. It accepts no body:
-  the callback URL comes from the stored subscription and the payload is never modified.
-  Returns `202` with the new `generation`, or `409` if the delivery is not dead-lettered
-  (duplicate or concurrent re-drive: only one request wins the conditional update).
-  Each call is written to `audit_logs`, and `last_redriven_by` / `last_redriven_at` are stored.
+- `GET /admin/webhooks/dead-letter?limit=50&page=1` lists dead-lettered deliveries with
+  pagination metadata (`page`, `limit`, `offset`, `total`, `totalPages`, `hasNextPage`).
+  `limit` is capped at 100. No payload or callback URL is returned.
+- `POST /admin/webhooks/dead-letter/:id/reprocess` re-queues one delivery with a fresh retry
+  schedule (`attempt_count = 0`, `next_retry_at = now`, generation bumped). It accepts no body and
+  requires an `Idempotency-Key` header. Returns `202` with the new delivery state, or `409` if the
+  delivery is not dead-lettered (duplicate or concurrent reprocess: only one request wins the
+  conditional update).
+- `POST /admin/webhooks/dead-letter/bulk-reprocess` accepts `{ "ids": number[] }` with at most 100
+  ids and reprocesses every matching delivery in one conditional update. Returns `202` with
+  `requested`, `reprocessed`, `skipped`, `notFound`, and `deliveries`. Requires an
+  `Idempotency-Key` header.
+- Each reprocessed delivery increments the Prometheus counter
+  `webhook_dead_letter_reprocessed_total{webhook_id="<subscription_id>", event_type="<event type>"}`.
+- Legacy aliases kept for compatibility:
+  - `GET /admin/webhooks/dead-letters?limit=50` (unpaginated list)
+  - `POST /admin/webhooks/deliveries/:deliveryId/redrive` (single re-drive, same `202`/`409` contract)
+- Each reprocess call is written to `audit_logs`, and `last_redriven_by` / `last_redriven_at` are stored.
 
 ## Runbook
 
