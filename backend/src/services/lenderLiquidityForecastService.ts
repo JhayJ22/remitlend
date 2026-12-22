@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { DEFAULT_MODE, roundDiv } from '../money/decimal.js';
+import { DEFAULT_MODE, roundDiv, scaledIntegerToNumber } from '../money/decimal.js';
 
 export interface PublishedPoolRules {
   poolId: string;
@@ -291,7 +291,10 @@ export function compareForecastToRedemptionOutcome(
   const absVariance = amountVarianceStroops < 0n ? -amountVarianceStroops : amountVarianceStroops;
   const varianceBps =
     horizon.estimatedAvailableStroops > 0n
-      ? Number(roundDiv(absVariance * 10_000n, horizon.estimatedAvailableStroops, DEFAULT_MODE))
+      ? scaledIntegerToNumber(
+          roundDiv(absVariance * 10_000n, horizon.estimatedAvailableStroops, DEFAULT_MODE),
+          0,
+        )
       : input.actualRedeemedStroops === 0n
         ? 0
         : 10_000;

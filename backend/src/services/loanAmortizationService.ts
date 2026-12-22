@@ -1,4 +1,10 @@
-import { roundToCents } from '../money/decimal.js';
+import {
+  DEFAULT_MODE,
+  fromStroopsNumber,
+  numberToStroops,
+  roundDiv,
+  roundStroopsToCents,
+} from '../money/decimal.js';
 
 /** Seconds per closed ledger, used when deriving deadlines from ledger heights. */
 export const LEDGER_CLOSE_SECONDS = 5;
@@ -62,54 +68,73 @@ export const buildAmortizationSchedule = (
   termLedgers: number,
   startDate: Date,
 ): AmortizationSchedule => {
-  const totalInterest = principal * (interestRateBps / 10_000);
-  const totalDue = principal + totalInterest;
+  // All money arithmetic is performed in exact integer stroops. Only the
+  // returned schedule fields are converted to display numbers at the end.
+  const principalStroops = numberToStroops(principal);
+  const totalInterestStroops = roundDiv(
+    principalStroops * BigInt(interestRateBps),
+    10_000n,
+    DEFAULT_MODE,
+  );
+  const totalDueStroops = principalStroops + totalInterestStroops;
 
   const LEDGER_DAY = 17280; // 1 day in ledgers
   const termDays = termLedgers / LEDGER_DAY;
 
   const periodCount = Math.max(1, Math.round(termDays / 30) || 1);
   const daysPerPeriod = termDays / periodCount;
+  const periodCountStroops = BigInt(periodCount);
 
-  const rawPrincipalPortion = principal / periodCount;
-  const rawInterestPortion = totalInterest / periodCount;
+  const rawPrincipalPortionStroops = roundDiv(
+    principalStroops,
+    periodCountStroops,
+    DEFAULT_MODE,
+  );
+  const rawInterestPortionStroops = roundDiv(
+    totalInterestStroops,
+    periodCountStroops,
+    DEFAULT_MODE,
+  );
 
   const schedule: AmortizationPeriod[] = [];
 
-  let remainingPrincipal = principal;
-  let remainingInterest = totalInterest;
+  let remainingPrincipal = principalStroops;
+  let remainingInterest = totalInterestStroops;
 
   for (let i = 1; i <= periodCount; i++) {
     const isLast = i === periodCount;
 
-    const principalPortion = isLast
-      ? roundToCents(remainingPrincipal)
-      : roundToCents(rawPrincipalPortion);
+    const principalPortionStroops = isLast
+      ? roundStroopsToCents(remainingPrincipal)
+      : roundStroopsToCents(rawPrincipalPortionStroops);
 
-    const interestPortion = isLast
-      ? roundToCents(remainingInterest)
-      : roundToCents(rawInterestPortion);
+    const interestPortionStroops = isLast
+      ? roundStroopsToCents(remainingInterest)
+      : roundStroopsToCents(rawInterestPortionStroops);
 
-    remainingPrincipal = roundToCents(remainingPrincipal - principalPortion);
-    remainingInterest = roundToCents(remainingInterest - interestPortion);
+    remainingPrincipal = roundStroopsToCents(remainingPrincipal - principalPortionStroops);
+    remainingInterest = roundStroopsToCents(remainingInterest - interestPortionStroops);
 
     const dueDate = addDays(startDate, Math.round(daysPerPeriod * i));
+    const runningBalanceStroops = remainingPrincipal > 0n ? remainingPrincipal : 0n;
 
     schedule.push({
       date: dueDate.toISOString(),
-      principalPortion,
-      interestPortion,
-      totalDue: roundToCents(principalPortion + interestPortion),
-      runningBalance: Math.max(0, remainingPrincipal),
+      principalPortion: fromStroopsNumber(principalPortionStroops),
+      interestPortion: fromStroopsNumber(interestPortionStroops),
+      totalDue: fromStroopsNumber(
+        roundStroopsToCents(principalPortionStroops + interestPortionStroops),
+      ),
+      runningBalance: fromStroopsNumber(runningBalanceStroops),
     });
   }
 
   return {
-    principal: roundToCents(principal),
+    principal: fromStroopsNumber(roundStroopsToCents(principalStroops)),
     interestRateBps,
     termLedgers,
-    totalInterest: roundToCents(totalInterest),
-    totalDue: roundToCents(totalDue),
+    totalInterest: fromStroopsNumber(roundStroopsToCents(totalInterestStroops)),
+    totalDue: fromStroopsNumber(roundStroopsToCents(totalDueStroops)),
     schedule,
   };
 };

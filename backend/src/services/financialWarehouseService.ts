@@ -882,7 +882,7 @@ export class FinancialWarehouseService {
     let grandTotalText = '0';
     for (const r of corridorRes.rows as Array<Record<string, unknown>>) {
       const total = safeStr(r.total_stroops);
-      byCorridor[safeStr(r.corridor)] = { count: Number(r.count ?? 0), totalStroops: total };
+      byCorridor[safeStr(r.corridor)] = { count: Number(r.count ?? 0), totalStroops: total }; // money-float-ok: count is a row count; totalStroops stays bigint
       grandTotalScaled += toScaledStroops(total, REMITTANCE_MONEY_SCALE);
       grandTotalText = total; // single-corridor fallback; combined text derived below
     }
@@ -946,7 +946,7 @@ export class FinancialWarehouseService {
       corridor: safeStr(r.corridor),
       fromCurrency: safeStr(r.from_currency),
       toCurrency: safeStr(r.to_currency),
-      remittanceCount: Number(r.remittance_count ?? 0),
+      remittanceCount: Number(r.remittance_count ?? 0), // money-float-ok: row count, not money
     }));
   }
 }

@@ -12,27 +12,42 @@ import {
 } from '../services/yieldHistoryService.js';
 import logger from '../utils/logger.js';
 import { CacheKeys, invalidateOnDeposit, invalidateOnWithdraw } from '../utils/cacheKeys.js';
+import {
+  DEFAULT_MODE,
+  parseStroopsValue,
+  roundDiv,
+  scaledIntegerToNumber,
+} from '../money/decimal.js';
 
 /**
  * The on-chain share price is scaled by SHARE_PRICE_SCALE (1,000,000 = 1.0).
  * Divide the raw value by this constant to obtain the human-readable ratio.
  */
-const SHARE_PRICE_SCALE = 1_000_000;
+const SHARE_PRICE_SCALE_BIGINT = 1_000_000n;
 
 /** Cache TTL for share price reads (30 seconds). Brief because price can move
  *  each ledger, but long enough to absorb burst requests on the same block. */
 const SHARE_PRICE_CACHE_TTL_SECONDS = 30;
 
 const ANNUAL_APY = 0.08; // 8% annual yield paid to depositors
+const ANNUAL_APY_BPS = 800n; // 8% expressed in basis points for integer math
+const MS_PER_YEAR = 365n * 24n * 60n * 60n * 1000n;
 
 /**
- * Parse a database value to a finite number, returning `fallback` (default 0)
- * when the input is null, undefined, an empty string, or non-finite (NaN / Infinity).
- * Prevents silent NaN propagation when SQL aggregations return null for empty tables.
+ * Parse a database stroop aggregate into an exact bigint, returning `fallback`
+ * (default 0n) for null/empty/malformed values. Never goes through floats.
  */
-function safeFloat(value: unknown, fallback = 0): number {
-  const n = parseFloat(String(value ?? fallback));
-  return Number.isFinite(n) ? n : fallback;
+function safeStroops(value: unknown, fallback = 0n): bigint {
+  try {
+    return parseStroopsValue(value);
+  } catch {
+    return fallback;
+  }
+}
+
+/** Convert a database integer count to a display number at the API boundary. */
+function safeInteger(value: unknown, fallback = 0): number {
+  return scaledIntegerToNumber(safeStroops(value, BigInt(fallback)), 0);
 }
 
 /**
@@ -63,19 +78,26 @@ export const getPoolStats = asyncHandler(async (_req: Request, res: Response) =>
     sorobanService.getWithdrawalCooldownLedgers().catch(() => 0),
   ]);
 
-  const totalDeposits = safeFloat(depositResult.rows[0]?.total_deposits);
-  const totalOutstanding = safeFloat(loanResult.rows[0]?.total_outstanding);
-  const activeLoansCount = Math.trunc(safeFloat(loanResult.rows[0]?.active_loans_count));
+  const totalDepositsStroops = safeStroops(depositResult.rows[0]?.total_deposits);
+  const totalOutstandingStroops = safeStroops(loanResult.rows[0]?.total_outstanding);
+  const activeLoansCount = safeInteger(loanResult.rows[0]?.active_loans_count);
 
-  const utilizationRate = totalDeposits > 0 ? Math.min(totalOutstanding / totalDeposits, 1) : 0;
+  // Utilization is stored as an integer scaled by 10_000, so the scaled value
+  // is also the basis-point figure. Cap at 100% (10_000 bps).
+  const rawUtilizationScaled =
+    totalDepositsStroops > 0n
+      ? roundDiv(totalOutstandingStroops * 10_000n, totalDepositsStroops, DEFAULT_MODE)
+      : 0n;
+  const utilizationScaled =
+    rawUtilizationScaled > 10_000n ? 10_000n : rawUtilizationScaled;
 
   res.json({
     success: true,
     data: {
-      totalDeposits,
-      totalOutstanding,
-      utilizationRate: parseFloat(utilizationRate.toFixed(4)),
-      utilizationBps: Math.round(utilizationRate * 10_000),
+      totalDeposits: scaledIntegerToNumber(totalDepositsStroops, 0),
+      totalOutstanding: scaledIntegerToNumber(totalOutstandingStroops, 0),
+      utilizationRate: scaledIntegerToNumber(utilizationScaled, 4),
+      utilizationBps: scaledIntegerToNumber(utilizationScaled, 0),
       apy: ANNUAL_APY,
       activeLoansCount,
       poolTokenAddress: process.env.POOL_TOKEN_ADDRESS,
@@ -116,26 +138,36 @@ export const getDepositorPortfolio = asyncHandler(async (req: Request, res: Resp
     `),
   ]);
 
-  const depositAmount = safeFloat(depositorResult.rows[0]?.deposit_amount);
-  const poolTotal = safeFloat(poolTotalResult.rows[0]?.pool_total);
+  const depositStroops = safeStroops(depositorResult.rows[0]?.deposit_amount);
+  const poolTotalStroops = safeStroops(poolTotalResult.rows[0]?.pool_total);
   const firstDepositAt = depositorResult.rows[0]?.first_deposit_at ?? null;
   const lastDepositAt = depositorResult.rows[0]?.last_deposit_at ?? null;
 
-  const sharePercent = poolTotal > 0 ? depositAmount / poolTotal : 0;
+  // Share of the pool, scaled to 6 decimals with integer arithmetic.
+  const shareScaled =
+    poolTotalStroops > 0n
+      ? roundDiv(depositStroops * 1_000_000n, poolTotalStroops, DEFAULT_MODE)
+      : 0n;
 
-  const daysDeposited = firstDepositAt
-    ? Math.max(0, (Date.now() - new Date(firstDepositAt).getTime()) / (1000 * 60 * 60 * 24))
-    : 0;
+  const elapsedMs = firstDepositAt
+    ? BigInt(Date.now() - new Date(firstDepositAt).getTime())
+    : 0n;
+  const positiveElapsedMs = elapsedMs > 0n ? elapsedMs : 0n;
 
-  const estimatedYield = depositAmount * ANNUAL_APY * (daysDeposited / 365);
+  // estimated_yield = deposit * (APY bps / 10_000) * (elapsed / one year)
+  const estimatedYieldStroops = roundDiv(
+    depositStroops * ANNUAL_APY_BPS * positiveElapsedMs,
+    10_000n * MS_PER_YEAR,
+    DEFAULT_MODE,
+  );
 
   res.json({
     success: true,
     data: {
       address,
-      depositAmount,
-      sharePercent: parseFloat(sharePercent.toFixed(6)),
-      estimatedYield: parseFloat(estimatedYield.toFixed(7)),
+      depositAmount: scaledIntegerToNumber(depositStroops, 0),
+      sharePercent: scaledIntegerToNumber(shareScaled, 6),
+      estimatedYield: scaledIntegerToNumber(estimatedYieldStroops, 0),
       apy: ANNUAL_APY,
       firstDepositAt,
       lastDepositAt,
@@ -408,7 +440,15 @@ export const getPoolSharePrice = asyncHandler(async (req: Request, res: Response
   }
 
   const sharePrice = await sorobanService.getSharePrice(token);
-  const sharePriceRatio = sharePrice / SHARE_PRICE_SCALE;
+  // Derive the human-readable ratio with integer arithmetic, then convert to
+  // a display number once at the API boundary.
+  const sharePriceStroops = safeStroops(sharePrice);
+  const sharePriceRatioScaled = roundDiv(
+    sharePriceStroops * 1_000_000n,
+    SHARE_PRICE_SCALE_BIGINT,
+    DEFAULT_MODE,
+  );
+  const sharePriceRatio = scaledIntegerToNumber(sharePriceRatioScaled, 6);
 
   const data = { sharePrice, sharePriceRatio };
 

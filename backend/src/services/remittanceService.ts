@@ -12,6 +12,7 @@ import {
 } from './corridorCatalogService.js';
 import { fxQuoteService, validateQuoteForAuthorizationPure } from './fxQuoteService.js';
 import { tariffDisclosureService, type FeeDisclosure } from './tariffDisclosureService.js';
+import { decimalToNumber, fromStroops } from '../money/decimal.js';
 
 export interface CreateRemittancePayload {
   recipientAddress: string;
@@ -117,7 +118,10 @@ export const remittanceService = {
     // so stale or unsupported corridor selections never cause partial side effects.
     let validatedCorridorId: string | null = null;
     let validatedCorridorVersion: number | null = null;
+    // Exact stroop/minor-unit representation of the send amount. All validation
+    // and the on-chain payment amount are derived from this integer value.
     const sendAmountMinor = decimalToMinorUnits(payload.amount);
+    const sendAmountDisplay = fromStroops(sendAmountMinor);
 
     if (payload.corridorId !== undefined) {
       if (payload.corridorVersion === undefined) {
@@ -184,7 +188,7 @@ export const remittanceService = {
           Operation.payment({
             destination: payload.recipientAddress,
             asset: paymentAsset,
-            amount: payload.amount.toString(),
+            amount: sendAmountDisplay,
           }),
         )
         .setTimeout(30)
@@ -213,7 +217,7 @@ export const remittanceService = {
             id,
             payload.senderAddress,
             payload.recipientAddress,
-            payload.amount,
+            sendAmountDisplay,
             normalizedFromCurrency,
             normalizedToCurrency,
             payload.memo || null,
@@ -242,7 +246,7 @@ export const remittanceService = {
           id: record.id,
           senderId: record.sender_id,
           recipientAddress: record.recipient_address,
-          amount: parseFloat(record.amount),
+          amount: decimalToNumber(record.amount),
           fromCurrency: record.from_currency,
           toCurrency: record.to_currency,
           memo: record.memo,
@@ -353,7 +357,7 @@ export const remittanceService = {
         id: r.id,
         senderId: r.sender_id,
         recipientAddress: r.recipient_address,
-        amount: parseFloat(r.amount),
+        amount: decimalToNumber(r.amount),
         fromCurrency: r.from_currency,
         toCurrency: r.to_currency,
         memo: r.memo,
@@ -405,7 +409,7 @@ export const remittanceService = {
         id: r.id,
         senderId: r.sender_id,
         recipientAddress: r.recipient_address,
-        amount: parseFloat(r.amount),
+        amount: decimalToNumber(r.amount),
         fromCurrency: r.from_currency,
         toCurrency: r.to_currency,
         memo: r.memo,
@@ -460,7 +464,7 @@ export const remittanceService = {
         id: r.id,
         senderId: r.sender_id,
         recipientAddress: r.recipient_address,
-        amount: parseFloat(r.amount),
+        amount: decimalToNumber(r.amount),
         fromCurrency: r.from_currency,
         toCurrency: r.to_currency,
         memo: r.memo,

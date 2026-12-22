@@ -154,14 +154,94 @@ export function fromStroops(value: bigint): string {
   return `${negative ? '-' : ''}${whole.toString()}.${fraction}`;
 }
 
+/** Number of stroops in one cent (two decimal places of a whole unit). */
+const STROOPS_PER_CENT = 100_000n;
+
+/**
+ * Parse a stroop-denominated integer value coming from the database or chain
+ * (a string, integer number, or bigint) without going through float math.
+ *
+ * `null`, `undefined`, and empty strings map to `0n`. PostgreSQL `NUMERIC`
+ * sums of integer stroops may carry a trailing `.0`, which is accepted. Any
+ * non-integer or malformed input throws {@link MoneyError} so precision is
+ * never silently lost.
+ */
+export function parseStroopsValue(value: unknown): bigint {
+  if (value === null || value === undefined || value === '') return 0n;
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value)) {
+      throw new MoneyError(`invalid stroop integer: ${String(value)}`);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return 0n;
+    const match = trimmed.match(/^(-?\d+)(?:\.0+)?$/);
+    if (!match) {
+      throw new MoneyError(`invalid stroop integer: ${JSON.stringify(value)}`);
+    }
+    return BigInt(match[1]!);
+  }
+  throw new MoneyError(`invalid stroop integer: ${String(value)}`);
+}
+
+/** Convert a human-entered number of whole units into exact stroops. */
+export function numberToStroops(value: number, mode: RoundingMode = DEFAULT_MODE): bigint {
+  if (!Number.isFinite(value)) {
+    throw new MoneyError(`invalid numeric amount: ${String(value)}`);
+  }
+  return toStroops(value.toFixed(STROOP_DECIMALS), mode);
+}
+
+/**
+ * Convert an exact stroop amount into a whole-unit JS number for the final
+ * display layer. All intermediate settlement math must stay in bigint.
+ */
+export function fromStroopsNumber(stroops: bigint): number {
+  return Number(stroops) / 10 ** STROOP_DECIMALS;
+}
+
+/** Convert an integer already scaled by `10 ** decimals` into a display number. */
+export function scaledIntegerToNumber(value: bigint, decimals: number): number {
+  if (decimals <= 0) return Number(value);
+  return Number(value) / 10 ** decimals;
+}
+
+/** Round a stroop amount to cent precision (two decimal places). */
+export function roundStroopsToCents(stroops: bigint, mode: RoundingMode = DEFAULT_MODE): bigint {
+  return roundDiv(stroops, STROOPS_PER_CENT, mode) * STROOPS_PER_CENT;
+}
+
+/**
+ * Parse a decimal amount (database numeric, API payload, or human string) into
+ * a display-layer JS number using the shared stroop pipeline. Non-numeric or
+ * empty values return `fallback` instead of propagating `NaN`.
+ */
+export function decimalToNumber(value: unknown, fallback = 0): number {
+  if (value === null || value === undefined || value === '') return fallback;
+  try {
+    if (typeof value === 'bigint') return fromStroopsNumber(value);
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) return fallback;
+      return fromStroopsNumber(numberToStroops(value));
+    }
+    return fromStroopsNumber(toStroops(String(value)));
+  } catch {
+    return fallback;
+  }
+}
+
 /**
  * Round a numeric amount to 2 decimal places (cents) using the policy's
- * default half-even rounding mode.
+ * default half-even rounding mode. The intermediate calculation is performed
+ * in integer stroops; only the returned value is a display number.
  */
 export function roundToCents(value: number, mode: RoundingMode = DEFAULT_MODE): number {
   if (!Number.isFinite(value)) return value;
-  const stroops = toStroops(value.toFixed(7), mode);
-  const cents = roundDiv(stroops, 100_000n, mode);
+  const stroops = numberToStroops(value, mode);
+  const cents = roundDiv(stroops, STROOPS_PER_CENT, mode);
   return Number(cents) / 100;
 }
 

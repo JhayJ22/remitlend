@@ -5,6 +5,7 @@ import { cacheService } from '../services/cacheService.js';
 import { sorobanService } from '../services/sorobanService.js';
 import { calculateTieredScore } from '../services/bayesianScoringService.js';
 import { CacheKeys, invalidateOnScoreUpdate } from '../utils/cacheKeys.js';
+import { decimalToNumber } from '../money/decimal.js';
 
 // ---------------------------------------------------------------------------
 // Score computation helpers
@@ -281,10 +282,10 @@ export async function computeScoreBreakdownResponse(
   const repaidOnTime = parseInt(breakdown.on_time_count || '0', 10);
   const repaidLate = parseInt(breakdown.late_count || '0', 10);
   const defaultedCount = parseInt(breakdown.defaulted_count || '0', 10);
-  const totalRepaid = parseFloat(breakdown.total_repaid || '0');
+  const totalRepaid = decimalToNumber(breakdown.total_repaid);
 
   // Convert average ledgers to days (1 ledger ≈ 5 seconds)
-  const avgLedgers = parseFloat(breakdown.avg_repayment_ledgers || '0');
+  const avgLedgers = decimalToNumber(breakdown.avg_repayment_ledgers);
   const avgDays = Math.round((avgLedgers * 5) / 86400);
   const averageRepaymentTime = avgLedgers > 0 ? `${avgDays} days` : 'N/A';
 

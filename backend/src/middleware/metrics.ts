@@ -532,7 +532,9 @@ export function recordLoanRejection(rejectionReason: string = 'unknown'): void {
 }
 
 export function updatePoolUtilization(poolId: string, utilizationRatio: number): void {
-  poolUtilizationGauge.set({ pool_id: poolId }, Math.max(0, Math.min(1, utilizationRatio)));
+  const clamped =
+    utilizationRatio < 0 ? 0 : utilizationRatio > 1 ? 1 : utilizationRatio;
+  poolUtilizationGauge.set({ pool_id: poolId }, clamped);
 }
 
 export function updateActiveLoans(status: string, count: number): void {

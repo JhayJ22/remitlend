@@ -1,5 +1,6 @@
 import { scValToNative, xdr } from '@stellar/stellar-sdk';
 import { query } from '../db/connection.js';
+import { decimalToNumber } from '../money/decimal.js';
 
 export const SHARE_PRICE_SCALE = 1_000_000;
 export const YIELD_HISTORY_ALLOWED_DAYS = [7, 30, 90] as const;
@@ -23,8 +24,7 @@ interface PoolEventRow {
 }
 
 function parseNumeric(value: unknown): number {
-  const n = parseFloat(String(value ?? 0));
-  return Number.isFinite(n) ? n : 0;
+  return decimalToNumber(value);
 }
 
 function parseDepositWithdrawAmounts(
@@ -125,7 +125,7 @@ function computeApy(netYield: number, depositedValue: number, daysElapsed: numbe
   }
   const periodReturn = netYield / depositedValue;
   const annualized = periodReturn * (365 / daysElapsed);
-  return parseFloat((annualized * 100).toFixed(4));
+  return decimalToNumber((annualized * 100).toFixed(4));
 }
 
 export function normalizeYieldHistoryDays(days: number | undefined): YieldHistoryDayRange {
@@ -235,9 +235,9 @@ export async function buildDepositorYieldHistory(
 
     points.push({
       timestamp: bucketEnd.toISOString(),
-      depositedValue: parseFloat(depositedValue.toFixed(7)),
-      currentValue: parseFloat(currentValue.toFixed(7)),
-      netYield: parseFloat(netYield.toFixed(7)),
+      depositedValue: decimalToNumber(depositedValue.toFixed(7)),
+      currentValue: decimalToNumber(currentValue.toFixed(7)),
+      netYield: decimalToNumber(netYield.toFixed(7)),
     });
   }
 

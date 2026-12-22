@@ -42,6 +42,12 @@ import {
   roundDiv,
   toStroops,
   fromStroops,
+  fromStroopsNumber,
+  numberToStroops,
+  parseStroopsValue,
+  scaledIntegerToNumber,
+  roundStroopsToCents,
+  decimalToNumber,
   splitProRata,
   RoundingMode,
   MoneyError,
@@ -339,6 +345,124 @@ describe('differential: buildAmortizationSchedule cross-layer determinism (#400)
   it('final period runningBalance is 0 (loan fully paid)', async () => {
     const build = await getSchedule();
     const schedule = build(100, 1200, 17280, EPOCH);
+    const last = schedule.schedule[schedule.schedule.length - 1]!;
+    expect(last.runningBalance).toBe(0);
+  });
+});
+
+// ─── #745: stroop conversion pipeline vectors for fixed call sites ────────────
+
+describe('differential: stroop conversion pipeline (#745)', () => {
+  it('parseStroopsValue preserves integers beyond float safe-integer precision', () => {
+    // parseFloat('9007199254740993') loses the final unit; bigint must not.
+    expect(parseStroopsValue('9007199254740993')).toBe(9_007_199_254_740_993n);
+    expect(parseStroopsValue('123456789012345678901234567890')).toBe(
+      123_456_789_012_345_678_901_234_567_890n,
+    );
+  });
+
+  it('parseStroopsValue accepts PostgreSQL NUMERIC integer sums and empty values', () => {
+    expect(parseStroopsValue('50000.0')).toBe(50_000n);
+    expect(parseStroopsValue(20000)).toBe(20_000n);
+    expect(parseStroopsValue(null)).toBe(0n);
+    expect(parseStroopsValue(undefined)).toBe(0n);
+    expect(parseStroopsValue('')).toBe(0n);
+  });
+
+  it('rejects fractional stroop values instead of silently truncating', () => {
+    expect(() => parseStroopsValue('12.5')).toThrow(MoneyError);
+    expect(() => parseStroopsValue(1.5)).toThrow(MoneyError);
+  });
+
+  it('remittance DB amount conversions route through the stroop pipeline', () => {
+    const vectors: Array<[string, number]> = [
+      ['25', 25],
+      ['123.45', 123.45],
+      ['0.0000001', 0.0000001],
+      ['0', 0],
+    ];
+    for (const [input, expected] of vectors) {
+      expect(decimalToNumber(input)).toBe(expected);
+      expect(fromStroopsNumber(toStroops(input))).toBe(expected);
+    }
+    expect(decimalToNumber(null)).toBe(0);
+    expect(decimalToNumber('not-a-number')).toBe(0);
+  });
+});
+
+describe('differential: pool share price and utilization rounding boundaries (#745)', () => {
+  const computeScaledRatio = (numerator: bigint, denominator: bigint, decimals: number) =>
+    scaledIntegerToNumber(
+      roundDiv(numerator * 10n ** BigInt(decimals), denominator, RoundingMode.HalfEven),
+      decimals,
+    );
+
+  it('share price de-scaling matches the 1.05 / 2.0 / 1.0 display vectors', () => {
+    const SCALE = 1_000_000n;
+    expect(
+      scaledIntegerToNumber(roundDiv(1_050_000n * SCALE, SCALE, RoundingMode.HalfEven), 6),
+    ).toBe(1.05);
+    expect(
+      scaledIntegerToNumber(roundDiv(2_000_000n * SCALE, SCALE, RoundingMode.HalfEven), 6),
+    ).toBe(2);
+    expect(
+      scaledIntegerToNumber(roundDiv(1_000_000n * SCALE, SCALE, RoundingMode.HalfEven), 6),
+    ).toBe(1);
+  });
+
+  it('utilization and share ratios round half-even at the display precision boundary', () => {
+    // 1 / 3 and 2 / 3 at 4 decimal places.
+    expect(computeScaledRatio(1n, 3n, 4)).toBe(0.3333);
+    expect(computeScaledRatio(2n, 3n, 4)).toBe(0.6667);
+    // 312.5 bps and 937.5 bps tie half-even: 312.5 → 312, 937.5 → 938.
+    expect(computeScaledRatio(1n, 32n, 4)).toBe(0.0312);
+    expect(computeScaledRatio(3n, 32n, 4)).toBe(0.0938);
+    // Deposit share at 6 decimal places.
+    expect(computeScaledRatio(1n, 8n, 6)).toBe(0.125);
+    expect(computeScaledRatio(1n, 3n, 6)).toBe(0.333333);
+  });
+});
+
+describe('differential: amortization rounding-boundary vectors (#745)', () => {
+  const getSchedule = async () => {
+    const { buildAmortizationSchedule } = await import(
+      '../services/loanAmortizationService.js'
+    );
+    return buildAmortizationSchedule;
+  };
+  const EPOCH = new Date('2024-01-15T00:00:00.000Z');
+
+  it('rounds stroops to cents with half-even tie-breaking', () => {
+    // 50_000 stroops is exactly half a cent → rounds to even (0).
+    expect(roundStroopsToCents(50_000n)).toBe(0n);
+    // 150_000 stroops is 1.5 cents → rounds to even (2 cents).
+    expect(roundStroopsToCents(150_000n)).toBe(200_000n);
+    // 250_000 stroops is 2.5 cents → rounds to even (2 cents).
+    expect(roundStroopsToCents(250_000n)).toBe(200_000n);
+    expect(numberToStroops(0.125)).toBe(1_250_000n);
+  });
+
+  it('applies half-even rounding to amortization totals at exact half-cent boundaries', async () => {
+    const build = await getSchedule();
+    // 0.1 principal at 500 bps = 50_000 stroops (half a cent) of interest.
+    const halfCent = build(0.1, 500, 17280, EPOCH);
+    expect(halfCent.totalInterest).toBe(0);
+    // 0.3 principal at 500 bps = 150_000 stroops (1.5 cents) → 2 cents.
+    const oneAndHalfCents = build(0.3, 500, 17280, EPOCH);
+    expect(oneAndHalfCents.totalInterest).toBeCloseTo(0.02, 7);
+  });
+
+  it('keeps a fractional-principal schedule deterministic and cent-rounded', async () => {
+    const build = await getSchedule();
+    const schedule = build(100.01, 1234, 17280 * 6, EPOCH);
+    const schedule2 = build(100.01, 1234, 17280 * 6, EPOCH);
+    expect(schedule).toEqual(schedule2);
+
+    for (const period of schedule.schedule) {
+      expect(Number(period.principalPortion.toFixed(2))).toBe(period.principalPortion);
+      expect(Number(period.interestPortion.toFixed(2))).toBe(period.interestPortion);
+      expect(period.runningBalance).toBeGreaterThanOrEqual(0);
+    }
     const last = schedule.schedule[schedule.schedule.length - 1]!;
     expect(last.runningBalance).toBe(0);
   });

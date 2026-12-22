@@ -31,6 +31,9 @@ jobs:
       - name: Lint
         run: npm run lint
         working-directory: backend
+      - name: Check for floating-point money conversions
+        run: node ../scripts/check-money-float-conversions.mjs
+        working-directory: backend
       - name: Build
         run: npm run build
         working-directory: backend

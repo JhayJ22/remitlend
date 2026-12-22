@@ -4,6 +4,7 @@ import { AppError } from '../errors/AppError.js';
 import { ErrorCode } from '../errors/errorCodes.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { getLoanConfig } from '../config/loanConfig.js';
+import { decimalToNumber } from '../money/decimal.js';
 import {
   buildAmortizationSchedule,
   DEFAULT_TERM_LEDGERS,
@@ -66,7 +67,7 @@ export const getLoanAmortizationSchedule = asyncHandler(
       throw AppError.notFound('Loan not fully approved', ErrorCode.LOAN_NOT_FOUND, 'loanId');
     }
 
-    const principal = Number.parseFloat(String(requestEvent.amount));
+    const principal = decimalToNumber(requestEvent.amount);
     const interestRateBps = Number.parseInt(
       String(approvalEvent.interest_rate_bps ?? DEFAULT_INTEREST_RATE_BPS),
       10,
