@@ -15,6 +15,13 @@ export const traceContextCounter = new client.Counter({
   registers: [metricsRegistry],
 });
 
+export const rateLimitDegradedGauge = new client.Gauge({
+  name: 'rate_limit_degraded',
+  help: '1 when the distributed rate limiter for a tier has fallen back to its in-memory limiter, 0 when Redis is healthy.',
+  labelNames: ['tier'] as const,
+  registers: [metricsRegistry],
+});
+
 export const challengeNonceCounter = new client.Counter({
   name: 'auth_challenge_nonce_total',
   help: 'Authentication challenge nonce outcomes.',

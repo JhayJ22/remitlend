@@ -31,7 +31,7 @@ import { registerStatusRoutes } from './routes/statusRoutes.js';
 import internalRoutes from './routes/internalRoutes.js';
 import partnerSubmissionRoutes from './routes/partnerSubmissionRoutes.js';
 import { requireApiKey } from './middleware/auth.js';
-import { globalRateLimiter } from './middleware/rateLimiter.js';
+import { distributedTieredRateLimiter } from './middleware/distributedRateLimiter.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { metricsHandler, metricsMiddleware } from './middleware/metrics.js';
 import { requestLogger } from './middleware/requestLogger.js';
@@ -178,7 +178,9 @@ app.use(compression());
 // Explicit request body size limit set to 100kb to mitigate payload-based DoS and unbounded audit log writes.
 // CSP reports (report-uri) arrive as `application/csp-report`, not plain JSON, so accept that type too.
 app.use(express.json({ limit: '100kb', type: ['application/json', 'application/csp-report'] }));
-app.use(globalRateLimiter);
+// Distributed Redis rate limiting with three tiers: per-API-key, per-user JWT,
+// and per-IP for unauthenticated requests (#747).
+app.use(distributedTieredRateLimiter);
 app.use(loadSheddingMiddleware());
 app.use(requestIdMiddleware);
 app.use(requestDeadlineMiddleware);

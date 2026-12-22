@@ -3,6 +3,7 @@ import type { Config } from 'jest';
 const config: Config = {
   preset: 'ts-jest',
   testEnvironment: 'node',
+  testTimeout: 15000,
   testMatch: ['**/*.test.ts', '**/*.spec.ts'],
   setupFilesAfterEnv: ['<rootDir>/src/tests/jest.setup.js'],
   moduleFileExtensions: ['ts', 'js', 'json', 'node'],
@@ -72,8 +73,7 @@ const config: Config = {
       setupFilesAfterEnv: ['<rootDir>/src/tests/jest.setup.js'],
       moduleFileExtensions: ['ts', 'js', 'json', 'node'],
       // Bounded execution: fail fast on hangs so outages cannot stall CI.
-      testTimeout: 15000,
-      maxWorkers: 1,
+
       transform: {
         '^.+\\.(ts|tsx)$': [
           'ts-jest',
@@ -110,8 +110,6 @@ const config: Config = {
       ],
       setupFilesAfterEnv: ['<rootDir>/src/tests/jest.setup.js'],
       moduleFileExtensions: ['ts', 'js', 'json', 'node'],
-      testTimeout: 15000,
-      maxWorkers: 1,
       transform: {
         '^.+\\.(ts|tsx)$': [
           'ts-jest',
