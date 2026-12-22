@@ -1,4 +1,8 @@
 #![no_std]
+
+#[cfg(test)]
+extern crate std;
+
 use soroban_sdk::{
     contract, contractclient, contracterror, contractimpl, contracttype, Address, BytesN, Env,
     String, Symbol, Vec,
@@ -917,7 +921,9 @@ impl LoanManager {
 
     fn collateral_amount(env: &Env, loan_id: u32) -> i128 {
         let loan_key = DataKey::Loan(loan_id);
-        if let Some(loan) = <migration::LoanMigrations as migration::MigrationHelper>::load_loan(env, loan_id) {
+        if let Some(loan) =
+            <migration::LoanMigrations as migration::MigrationHelper>::load_loan(env, loan_id)
+        {
             Self::bump_persistent_ttl(env, &loan_key);
             loan.collateral_amount
         } else {
@@ -1752,10 +1758,8 @@ impl LoanManager {
         }
 
         let (total_debt, _) = Self::current_total_debt(&env, &mut loan)?;
-        let ratio_bps = Self::current_ratio_bps(
-            Self::value_collateral(loan.collateral_amount),
-            total_debt,
-        );
+        let ratio_bps =
+            Self::current_ratio_bps(Self::value_collateral(loan.collateral_amount), total_debt);
         Ok((loan.collateral_amount, total_debt, ratio_bps))
     }
 
@@ -2059,13 +2063,7 @@ impl LoanManager {
         events::loan_purged(&env, loan_id);
         let mut purged_loan = loan.clone();
         purged_loan.collateral_amount = 0;
-        events::loan_lifecycle_v1(
-            &env,
-            Symbol::new(&env, "purged"),
-            loan_id,
-            &purged_loan,
-            0,
-        );
+        events::loan_lifecycle_v1(&env, Symbol::new(&env, "purged"), loan_id, &purged_loan, 0);
         Ok(())
     }
 
@@ -2317,13 +2315,9 @@ impl LoanManager {
             .ledger()
             .sequence()
             .saturating_add(Self::RISK_TIMELOCK_LEDGERS);
-        env.storage().instance().set(
-            &key,
-            &PendingRiskChange {
-                value,
-                eta_ledger,
-            },
-        );
+        env.storage()
+            .instance()
+            .set(&key, &PendingRiskChange { value, eta_ledger });
         Self::bump_instance_ttl(&env);
         events::risk_change_proposed(&env, param, value, eta_ledger);
 
@@ -2939,13 +2933,7 @@ impl LoanManager {
 
         events::loan_defaulted(&env, loan_id, loan.borrower.clone());
         loan.collateral_amount = 0;
-        events::loan_lifecycle_v1(
-            &env,
-            Symbol::new(&env, "defaulted"),
-            loan_id,
-            &loan,
-            0,
-        );
+        events::loan_lifecycle_v1(&env, Symbol::new(&env, "defaulted"), loan_id, &loan, 0);
         Ok(())
     }
 
@@ -3121,13 +3109,7 @@ impl LoanManager {
 
             events::loan_defaulted(&env, loan_id, loan.borrower.clone());
             loan.collateral_amount = 0;
-            events::loan_lifecycle_v1(
-                &env,
-                Symbol::new(&env, "defaulted"),
-                loan_id,
-                &loan,
-                0,
-            );
+            events::loan_lifecycle_v1(&env, Symbol::new(&env, "defaulted"), loan_id, &loan, 0);
             defaulted_count = defaulted_count
                 .checked_add(1)
                 .expect("defaulted count overflow");

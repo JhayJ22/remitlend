@@ -6,13 +6,17 @@
 
 use crate::{migration::LoanV1, LoanStatus};
 use soroban_sdk::Address;
+use std::vec::Vec;
 
 const SNAPSHOT: &str = include_str!("loan_manager_v3_schema_v1.csv");
 
 fn field(key: &str) -> &'static str {
     SNAPSHOT
         .lines()
-        .find_map(|line| line.strip_prefix(key).and_then(|value| value.strip_prefix(',')))
+        .find_map(|line| {
+            line.strip_prefix(key)
+                .and_then(|value| value.strip_prefix(','))
+        })
         .unwrap_or_else(|| panic!("archived storage fixture is missing `{key}`"))
 }
 

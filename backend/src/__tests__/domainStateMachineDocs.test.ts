@@ -20,26 +20,30 @@ const read = (relativePath: string): string =>
 
 const DOMAIN_DOC_PATH = 'docs/domain-state-machines.md';
 
+function getRustLoanEnumVariants(): string[] {
+  const contractSource = read('contracts/loan_manager/src/lib.rs');
+  const enumMatch = contractSource.match(/pub enum LoanStatus \{([\s\S]*?)\}/);
+
+  expect(enumMatch).not.toBeNull();
+
+  return ((enumMatch as RegExpMatchArray)[1] ?? '')
+    .split('\n')
+    .map((line) =>
+      line
+        .replace(/\/\/.*$/, '')
+        .trim()
+        .replace(/,$/, '')
+        .trim(),
+    )
+    .filter((line) => /^[A-Z][A-Za-z]*$/.test(line));
+}
+
 describe('domain and state-machine reference', () => {
   const doc = read(DOMAIN_DOC_PATH);
 
   describe('loan states', () => {
     it('documents every variant of the on-chain LoanStatus enum', () => {
-      const contractSource = read('contracts/loan_manager/src/lib.rs');
-      const enumMatch = contractSource.match(/pub enum LoanStatus \{([\s\S]*?)\}/);
-
-      expect(enumMatch).not.toBeNull();
-
-      const variants = (enumMatch as RegExpMatchArray)[1]
-        .split('\n')
-        .map((line) =>
-          line
-            .replace(/\/\/.*$/, '')
-            .trim()
-            .replace(/,$/, '')
-            .trim(),
-        )
-        .filter((line) => /^[A-Z][A-Za-z]*$/.test(line));
+      const variants = getRustLoanEnumVariants();
 
       expect(variants.length).toBeGreaterThanOrEqual(7);
 
@@ -71,12 +75,89 @@ describe('domain and state-machine reference', () => {
         'Pending --> Approved',
         'Pending --> Rejected',
         'Pending --> Cancelled',
+        'Approved --> Approved',
         'Approved --> Repaid',
         'Approved --> Defaulted',
-        'Defaulted --> Liquidated',
+        'Approved --> Liquidated',
+        'Repaid --> Repaid',
+        'Defaulted --> Defaulted',
       ]) {
         expect(body).toContain(transition);
       }
+    });
+
+    it('cross-checks the markdown state table against the Rust enum and terminal classification', () => {
+      const enumVariants = getRustLoanEnumVariants();
+      const loanSectionStart = doc.indexOf('## Loan lifecycle');
+      const transactionSectionStart = doc.indexOf('## Transaction submission');
+      const loanSection = doc.slice(
+        loanSectionStart,
+        transactionSectionStart > loanSectionStart ? transactionSectionStart : undefined,
+      );
+      const stateRows = loanSection
+        .split('\n')
+        .map((line) => line.match(/^\| `([A-Z][A-Za-z]*)` \| (yes|no) \|/))
+        .filter((match): match is RegExpMatchArray => match !== null)
+        .map((match) => ({ state: match[1], terminal: match[2] === 'yes' }));
+
+      // The markdown table must document exactly the Rust enum variants.
+      expect(stateRows.map((row) => row.state).sort()).toEqual([...enumVariants].sort());
+
+      // The terminal column must match TERMINAL_LOAN_STATES in the formal
+      // verification table used by the contract tests.
+      const verificationSource = read('contracts/loan_manager/src/formal_verification.rs');
+      const terminalBlock = verificationSource.match(
+        /pub const TERMINAL_LOAN_STATES: \[LoanStatus; \d+\] = \[([\s\S]*?)\];/,
+      );
+      expect(terminalBlock).not.toBeNull();
+      const terminalBody = (terminalBlock as RegExpMatchArray)[1] ?? '';
+      const rustTerminalStates = Array.from(
+        terminalBody.matchAll(/LoanStatus::([A-Z][A-Za-z]*)/g),
+      ).map((match) => match[1] ?? '');
+
+      const markdownTerminalStates = stateRows
+        .filter((row) => row.terminal)
+        .map((row) => row.state)
+        .sort();
+      expect(rustTerminalStates.sort()).toEqual(markdownTerminalStates);
+    });
+
+    it('cross-checks the mermaid diagram against LOAN_TRANSITIONS in formal_verification.rs', () => {
+      const diagram = doc.match(/```mermaid([\s\S]*?)```/);
+      expect(diagram).not.toBeNull();
+      const body = (diagram as RegExpMatchArray)[1] ?? '';
+
+      const documentedTriples = body
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.includes('-->'))
+        .map((line) => {
+          const [left = '', right = ''] = line.split('-->');
+          const from = left.trim();
+          const [toPart = '', trigger] = right.split(':');
+          const to = toPart.trim();
+          if (from === '[*]' || to === '[*]' || !trigger) return null;
+          const entry = (trigger.trim().split('(')[0] ?? '').trim();
+          return `${from} ${entry} ${to}`;
+        })
+        .filter((triple): triple is string => triple !== null)
+        .sort();
+
+      const verificationSource = read('contracts/loan_manager/src/formal_verification.rs');
+      const tableBlock = verificationSource.match(
+        /loan_state_machine! \{([\s\S]*?)\n\}/,
+      );
+      expect(tableBlock).not.toBeNull();
+      const tableBody = (tableBlock as RegExpMatchArray)[1] ?? '';
+      const rustTriples = Array.from(
+        tableBody.matchAll(
+          /([A-Z][A-Za-z]*) -- "([a-z_]+)" --> ([A-Z][A-Za-z]*)/g,
+        ),
+      )
+        .map((match) => `${match[1] ?? ''} ${match[2] ?? ''} ${match[3] ?? ''}`)
+        .sort();
+
+      expect(rustTriples).toEqual(documentedTriples);
     });
   });
 
