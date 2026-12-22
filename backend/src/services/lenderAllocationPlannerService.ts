@@ -1,4 +1,5 @@
 import type { AssetRiskTier } from './lenderPoolComparisonService.js';
+import { scaledIntegerToNumber } from '../money/decimal.js';
 
 export interface PlannerPoolCandidate {
   readonly poolId: string;
@@ -123,7 +124,7 @@ function validateConstraints(constraints: AllocationPolicyConstraints): void {
 
 function shareBps(amount: bigint, total: bigint): number {
   if (total <= 0n || amount <= 0n) return 0;
-  return Number((amount * BPS_DENOMINATOR) / total);
+  return scaledIntegerToNumber((amount * BPS_DENOMINATOR) / total, 0);
 }
 
 function checkPoolEligibility(
@@ -444,9 +445,13 @@ export class LenderAllocationPlannerService {
       : totalCapitalStroops;
 
     const weightedProjectedNetYieldBps =
-      totalAllocatedStroops > 0n ? Number(weightedYieldNumerator / totalAllocatedStroops) : 0;
+      totalAllocatedStroops > 0n
+        ? scaledIntegerToNumber(weightedYieldNumerator / totalAllocatedStroops, 0)
+        : 0;
     const weightedFeeDragBps =
-      totalAllocatedStroops > 0n ? Number(weightedFeeNumerator / totalAllocatedStroops) : 0;
+      totalAllocatedStroops > 0n
+        ? scaledIntegerToNumber(weightedFeeNumerator / totalAllocatedStroops, 0)
+        : 0;
 
     return {
       simulationMode: true,

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { query, type PoolClient } from '../db/connection.js';
 import logger from '../utils/logger.js';
+import { fromStroopsNumber, toStroops } from '../money/decimal.js';
 
 /**
  * Domain event types appended to the append-only `loan_state_events` table.
@@ -169,10 +170,13 @@ interface FoldableEvent {
   actor: string | null;
 }
 
-const toAmount = (value: unknown): number => {
-  if (value === undefined || value === null) return 0;
-  const numeric = typeof value === 'number' ? value : Number.parseFloat(String(value));
-  return Number.isFinite(numeric) ? numeric : 0;
+const toAmountStroops = (value: unknown): bigint => {
+  if (value === undefined || value === null || value === '') return 0n;
+  try {
+    return toStroops(String(value));
+  } catch {
+    return 0n;
+  }
 };
 
 /**
@@ -198,17 +202,19 @@ export const foldLoanState = (events: FoldableEvent[]): ReplaySnapshot => {
 
   let firstEventAt: Date | null = null;
   let lastEventAt: Date | null = null;
+  let principalStroops = 0n;
+  let totalRepaidStroops = 0n;
 
   for (const event of events) {
     const at = event.occurredAt;
     if (!firstEventAt || at < firstEventAt) firstEventAt = at;
     if (!lastEventAt || at > lastEventAt) lastEventAt = at;
 
-    const amount = toAmount(event.payload?.amount ?? event.amount);
+    const amount = toAmountStroops(event.payload?.amount ?? event.amount);
 
     switch (event.eventType) {
       case 'LoanRequested':
-        if (amount > 0) state.principal = amount;
+        if (amount > 0n) principalStroops = amount;
         if (state.status === 'unknown') state.status = 'requested';
         break;
       case 'LoanApproved':
@@ -218,10 +224,10 @@ export const foldLoanState = (events: FoldableEvent[]): ReplaySnapshot => {
         }
         break;
       case 'LoanRepaid':
-        state.totalRepaid += amount;
+        totalRepaidStroops += amount;
         break;
       case 'LoanRefinanced':
-        if (amount > 0) state.principal = amount;
+        if (amount > 0n) principalStroops = amount;
         if (!state.cancelled && !state.rejected && !state.liquidated && !state.defaulted) {
           state.status = 'active';
         }
@@ -259,6 +265,8 @@ export const foldLoanState = (events: FoldableEvent[]): ReplaySnapshot => {
   return {
     loanId,
     ...state,
+    principal: fromStroopsNumber(principalStroops),
+    totalRepaid: fromStroopsNumber(totalRepaidStroops),
     eventCount: events.length,
     firstEventAt: firstEventAt ? firstEventAt.toISOString() : null,
     lastEventAt: lastEventAt ? lastEventAt.toISOString() : null,

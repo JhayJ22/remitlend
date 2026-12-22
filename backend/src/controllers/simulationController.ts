@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { query } from '../db/connection.js';
 import { sorobanService } from '../services/sorobanService.js';
-import { fromStroops, MoneyError } from '../money/decimal.js';
+import { decimalToNumber, fromStroops, MoneyError } from '../money/decimal.js';
 
 /**
  * `contract_events.amount` is a Postgres `NUMERIC` column holding an integer
@@ -83,7 +83,7 @@ export const getRemittanceHistory = asyncHandler(async (req: Request, res: Respo
   const historyMap = new Map(
     Array.from(historyStroops.entries()).map(([key, { month, amountStroops, status }]) => [
       key,
-      { month, amount: Number(fromStroops(amountStroops)), status },
+      { month, amount: decimalToNumber(fromStroops(amountStroops)), status },
     ]),
   );
 

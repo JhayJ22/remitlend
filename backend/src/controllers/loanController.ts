@@ -11,6 +11,7 @@ import {
   decodeCursor,
 } from '../utils/pagination.js';
 import logger from '../utils/logger.js';
+import { decimalToNumber, fromStroopsNumber, toStroops } from '../money/decimal.js';
 import {
   LEDGER_CLOSE_SECONDS,
   DEFAULT_TERM_LEDGERS,
@@ -231,12 +232,10 @@ export const getBorrowerLoans = asyncHandler(async (req: Request, res: Response)
     const isPending = row.status === 'pending_indexing';
     return {
       loanId: Number(row.loan_id),
-      principal: Number.parseFloat((row.principal as string) || '0'),
-      accruedInterest: isPending
-        ? null
-        : Number.parseFloat((row.accrued_interest as string) || '0'),
-      totalRepaid: Number.parseFloat((row.total_repaid as string) || '0'),
-      totalOwed: isPending ? null : Number.parseFloat((row.total_owed as string) || '0'),
+      principal: decimalToNumber(row.principal),
+      accruedInterest: isPending ? null : decimalToNumber(row.accrued_interest),
+      totalRepaid: decimalToNumber(row.total_repaid),
+      totalOwed: isPending ? null : decimalToNumber(row.total_owed),
       nextPaymentDeadline: new Date(row.next_payment_deadline as string).toISOString(),
       status: row.status as 'active' | 'repaid' | 'defaulted' | 'pending_indexing',
       borrower: row.address as string,
@@ -323,12 +322,13 @@ export const getLoanDetails = asyncHandler(async (req: Request, res: Response) =
     (event: Record<string, unknown>) => event.event_type === 'LoanRepaid',
   );
 
-  const principal = Number.parseFloat(requestEvent?.amount || '0');
-  const totalRepaid = repaymentEvents.reduce(
-    (sum: number, event: Record<string, unknown>) =>
-      sum + Number.parseFloat((event.amount as string) || '0'),
-    0,
+  const principal = decimalToNumber(requestEvent?.amount);
+  const totalRepaidStroops = repaymentEvents.reduce(
+    (sum: bigint, event: Record<string, unknown>) =>
+      sum + toStroops((event.amount as string) || '0'),
+    0n,
   );
+  const totalRepaid = fromStroopsNumber(totalRepaidStroops);
 
   const rateBps = approvalEvent?.interest_rate_bps || DEFAULT_INTEREST_RATE_BPS;
   const termLedgers = approvalEvent?.term_ledgers || DEFAULT_TERM_LEDGERS;

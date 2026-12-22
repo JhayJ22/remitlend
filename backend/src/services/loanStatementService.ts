@@ -16,7 +16,7 @@
 import { createHash } from 'node:crypto';
 import { query, withTransaction } from '../db/connection.js';
 import { getLoanStateEvents } from './loanStateEventStore.js';
-import { roundToCents } from '../money/decimal.js';
+import { decimalToNumber, roundToCents } from '../money/decimal.js';
 import { AppError } from '../errors/AppError.js';
 import logger from '../utils/logger.js';
 
@@ -66,12 +66,7 @@ export interface LoanStatement {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function toNumber(v: unknown): number {
-  if (typeof v === 'number') return v;
-  if (typeof v === 'string') {
-    const n = parseFloat(v);
-    return Number.isNaN(n) ? 0 : n;
-  }
-  return 0;
+  return decimalToNumber(v);
 }
 
 function sha256(text: string): string {
@@ -86,12 +81,12 @@ function rowToStatement(r: Record<string, unknown>, lineItems: StatementLineItem
     periodStart: (r.period_start as Date).toISOString(),
     periodEnd: (r.period_end as Date).toISOString(),
     currency: r.currency as string,
-    openingBalance: parseFloat(r.opening_balance as string),
-    closingBalance: parseFloat(r.closing_balance as string),
-    totalPrincipal: parseFloat(r.total_principal as string),
-    totalInterest: parseFloat(r.total_interest as string),
-    totalFees: parseFloat(r.total_fees as string),
-    totalPayments: parseFloat(r.total_payments as string),
+    openingBalance: decimalToNumber(r.opening_balance),
+    closingBalance: decimalToNumber(r.closing_balance),
+    totalPrincipal: decimalToNumber(r.total_principal),
+    totalInterest: decimalToNumber(r.total_interest),
+    totalFees: decimalToNumber(r.total_fees),
+    totalPayments: decimalToNumber(r.total_payments),
     contentHash: r.content_hash as string,
     lineItems,
     generatedAt: (r.generated_at as Date).toISOString(),
@@ -221,7 +216,8 @@ export async function generateLoanStatement(opts: {
         feeAmount = feePaid;
         paymentAmount = roundToCents(paid + feePaid);
 
-        runningBalance = roundToCents(Math.max(0, runningBalance - principalPaid));
+        const nextBalance = runningBalance - principalPaid;
+        runningBalance = roundToCents(nextBalance > 0 ? nextBalance : 0);
         totalInterest = roundToCents(totalInterest + interestPaid);
         totalFees = roundToCents(totalFees + feePaid);
         totalPayments = roundToCents(totalPayments + paymentAmount);
@@ -237,7 +233,7 @@ export async function generateLoanStatement(opts: {
           const delta = roundToCents(newPrincipal - runningBalance);
           principalAmount = delta;
           runningBalance = roundToCents(newPrincipal);
-          totalPrincipal = roundToCents(totalPrincipal + Math.max(0, delta));
+          totalPrincipal = roundToCents(totalPrincipal + (delta > 0 ? delta : 0));
         }
         entryType = 'adjustment';
         description = 'Loan refinanced';
@@ -408,11 +404,11 @@ export async function getLoanStatement(id: number, borrowerId: string): Promise<
     entryDate: (r.entry_date as Date).toISOString(),
     entryType: r.entry_type as LineItemType,
     description: r.description as string,
-    principalAmount: parseFloat(r.principal_amount as string),
-    interestAmount: parseFloat(r.interest_amount as string),
-    feeAmount: parseFloat(r.fee_amount as string),
-    paymentAmount: parseFloat(r.payment_amount as string),
-    runningBalance: parseFloat(r.running_balance as string),
+    principalAmount: decimalToNumber(r.principal_amount),
+    interestAmount: decimalToNumber(r.interest_amount),
+    feeAmount: decimalToNumber(r.fee_amount),
+    paymentAmount: decimalToNumber(r.payment_amount),
+    runningBalance: decimalToNumber(r.running_balance),
     sourceEventType: (r.source_event_type as string | null) ?? null,
     sourceEventId: (r.source_event_id as string | null) ?? null,
     sourceTxHash: (r.source_tx_hash as string | null) ?? null,
