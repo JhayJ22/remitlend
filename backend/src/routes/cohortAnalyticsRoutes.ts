@@ -16,8 +16,8 @@
  */
 
 import { Router } from 'express';
-import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
+import { DistributedRateLimiter } from '../middleware/distributedRateLimiter.js';
 import { requireJwtAuth, requireRoles } from '../middleware/jwtAuth.js';
 import { validateQuery } from '../middleware/validation.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
@@ -34,14 +34,16 @@ import { AppError } from '../errors/AppError.js';
 
 const router = Router();
 
-const cohortRateLimiter = rateLimit({
+const cohortRateLimiter = new DistributedRateLimiter({
   windowMs: 60_000,
   max: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many cohort analytics requests, please try again later.' },
+  tier: 'user',
+  keyGenerator: (req) => {
+    const user = (req as unknown as { user?: { publicKey: string } }).user;
+    return user?.publicKey ?? `ip:${req.ip ?? 'unknown'}`;
+  },
   skip: () => process.env.NODE_ENV === 'test',
-});
+}).middleware();
 
 const cohortQuerySchema = z.object({
   dimension: z.enum(APPROVED_COHORT_DIMENSIONS),

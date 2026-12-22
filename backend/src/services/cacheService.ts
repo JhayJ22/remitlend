@@ -156,6 +156,19 @@ return 0
    * @returns true if the key existed and the value matched (key deleted),
    *          false if the key was absent or the value did not match.
    */
+  /**
+   * Run a Lua script against Redis after ensuring the connection is open.
+   * Used by the distributed rate limiter for atomic sliding-window updates.
+   * Throws on Redis failure so callers can apply their own fallback policy.
+   */
+  async eval(
+    script: string,
+    options: { keys: string[]; arguments: string[] },
+  ): Promise<unknown> {
+    await this.ensureConnected();
+    return this.client!.eval(script, options);
+  }
+
   async deleteIfMatch(key: string, expectedValue: string): Promise<boolean> {
     try {
       await this.ensureConnected();
