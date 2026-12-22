@@ -1,112 +1,84 @@
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import type { Request } from 'express';
+import { ipKeyGenerator } from 'express-rate-limit';
+import {
+  DistributedRateLimiter,
+  distributedTieredRateLimiter,
+  type RateLimitTier,
+} from './distributedRateLimiter.js';
 
 /**
- * Rate limiter → endpoint mapping (see issue #44).
+ * Rate limiter → endpoint mapping (see issue #44, #747).
  *
- * All limiters are keyed per-IP by default; login also keys on the wallet
- * public key so a single IP cannot brute-force many distinct wallets.
+ * All production limiters are backed by the Redis sliding-window
+ * `DistributedRateLimiter` so counters are shared across instances behind a
+ * load balancer. If Redis is unavailable the limiter falls back to an in-memory
+ * sliding window and raises the `rate_limit_degraded` Prometheus gauge.
  *
  *   challengeRateLimiter   → POST   /api/auth/challenge
  *   loginRateLimiter       → POST   /api/auth/login        (keyed by IP + pubkey)
  *   ipLoginRateLimiter     → POST   /api/auth/login        (keyed by IP)
  *   verifyRateLimiter      → GET    /api/auth/verify
  *   strictRateLimiter      → admin routes (disputes, indexer, webhooks)
- *   globalRateLimiter      → (reserved) general API guard
+ *   globalRateLimiter      → tiered guard mounted for all API routes
  *   simulationRateLimiter  → simulation routes (skipped in test env)
  */
-export const createRateLimiter = (max: number, windowMinutes: number = 15) =>
-  rateLimit({
-    windowMs: windowMinutes * 60 * 1000,
-    max,
-    message: { error: 'Too many requests, please try again later.' },
-    standardHeaders: true,
-    legacyHeaders: false,
-  });
 
-export const globalRateLimiter = createRateLimiter(100);
+const ipIdentifier = (req: Request) => ipKeyGenerator(req.ip ?? 'unknown');
+
+export const createRateLimiter = (
+  max: number,
+  windowMinutes: number = 15,
+  tier: RateLimitTier = 'ip',
+) =>
+  new DistributedRateLimiter({
+    max,
+    windowMs: windowMinutes * 60 * 1000,
+    tier,
+    keyGenerator: (req) => `ip:${ipIdentifier(req)}`,
+  }).middleware();
+
+// The global guard selects per-API-key, per-user-JWT, or per-IP automatically.
+export const globalRateLimiter = distributedTieredRateLimiter;
 export const strictRateLimiter = createRateLimiter(10, 45);
 
 // Auth endpoints: 10 req/min per IP (stricter rate limiting for brute-force protection)
-export const challengeRateLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
+export const challengeRateLimiter = new DistributedRateLimiter({
   max: 10,
-  keyGenerator: (req) => ipKeyGenerator(req.ip ?? 'unknown'),
-  message: {
-    success: false,
-    message: 'Too many challenge requests, please try again later.',
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
-  handler: (_req, res, _next, options) => {
-    res.setHeader('Retry-After', Math.ceil(options.windowMs / 1000));
-    res.status(429).json(options.message);
-  },
-});
+  windowMs: 60 * 1000,
+  tier: 'ip',
+  keyGenerator: (req) => `ip:${ipIdentifier(req)}`,
+}).middleware();
 
-export const loginRateLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
+export const loginRateLimiter = new DistributedRateLimiter({
   max: 5,
+  windowMs: 60 * 1000,
+  tier: 'ip',
   keyGenerator: (req) =>
-    `${ipKeyGenerator(req.ip ?? 'unknown')}:${req.body?.publicKey ?? 'unknown'}`,
-  message: {
-    success: false,
-    message: 'Too many login attempts, please try again later.',
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
-  handler: (_req, res, _next, options) => {
-    res.setHeader('Retry-After', Math.ceil(options.windowMs / 1000));
-    res.status(429).json(options.message);
-  },
-});
+    `${ipIdentifier(req)}:${req.body?.publicKey ?? 'unknown'}`,
+}).middleware();
 
-export const ipLoginRateLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
+export const ipLoginRateLimiter = new DistributedRateLimiter({
   max: 5,
-  keyGenerator: (req) => ipKeyGenerator(req.ip ?? 'unknown'),
-  message: {
-    success: false,
-    message: 'Too many login attempts from this IP, please try again later.',
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
-  handler: (_req, res, _next, options) => {
-    res.setHeader('Retry-After', Math.ceil(options.windowMs / 1000));
-    res.status(429).json(options.message);
-  },
-});
+  windowMs: 60 * 1000,
+  tier: 'ip',
+  keyGenerator: (req) => `ip:${ipIdentifier(req)}`,
+}).middleware();
 
-export const verifyRateLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
+export const verifyRateLimiter = new DistributedRateLimiter({
   max: 10,
-  keyGenerator: (req) => ipKeyGenerator(req.ip ?? 'unknown'),
-  message: { success: false, message: 'Too many verification attempts' },
-  standardHeaders: true,
-  legacyHeaders: false,
-  handler: (_req, res, _next, options) => {
-    res.setHeader('Retry-After', Math.ceil(options.windowMs / 1000));
-    res.status(429).json(options.message);
-  },
-});
+  windowMs: 60 * 1000,
+  tier: 'ip',
+  keyGenerator: (req) => `ip:${ipIdentifier(req)}`,
+}).middleware();
 
 // Simulation endpoints: 5 req/min per authenticated user
-export const simulationRateLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
+export const simulationRateLimiter = new DistributedRateLimiter({
   max: 5,
+  windowMs: 60 * 1000,
+  tier: 'user',
   keyGenerator: (req) => {
-    // Use authenticated user's public key if available, otherwise fall back to IP
     const user = (req as unknown as { user?: { publicKey: string } }).user;
-    return user?.publicKey ?? ipKeyGenerator(req.ip ?? 'unknown');
+    return user?.publicKey ?? `ip:${ipIdentifier(req)}`;
   },
-  message: {
-    success: false,
-    message: 'Too many simulation requests, please try again later.',
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
   skip: () => process.env.NODE_ENV === 'test',
-  handler: (_req, res, _next, options) => {
-    res.setHeader('Retry-After', Math.ceil(options.windowMs / 1000));
-    res.status(429).json(options.message);
-  },
-});
+}).middleware();

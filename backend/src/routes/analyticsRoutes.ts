@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
+import { DistributedRateLimiter } from '../middleware/distributedRateLimiter.js';
 import { requireJwtAuth, requireRoles } from '../middleware/jwtAuth.js';
 import { validateBody, validateQuery } from '../middleware/validation.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
@@ -34,14 +34,13 @@ export function resolveWindow(q: { from?: string; to?: string; bucket?: string }
   return { from, to, bucket: (q.bucket ?? 'day') as (typeof ANALYTICS_BUCKETS)[number] };
 }
 
-const protocolStatsRateLimiter = rateLimit({
+const protocolStatsRateLimiter = new DistributedRateLimiter({
   windowMs: 60 * 1000,
   max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many requests, please try again later.' },
+  tier: 'ip',
+  keyGenerator: (req) => `ip:${req.ip ?? 'unknown'}`,
   skip: () => process.env.NODE_ENV === 'test',
-});
+}).middleware();
 
 const protocolStatsCache = createSwrCacheMiddleware({
   key: (req) => {

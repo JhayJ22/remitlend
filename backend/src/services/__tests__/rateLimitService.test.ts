@@ -125,4 +125,35 @@ describe('rateLimitService', () => {
     expect(result.allowed).toBe(true);
     expect(result.remaining).toBe(5);
   });
+
+  it('falls back to the configured window when Redis reports no TTL after expiry', async () => {
+    mockEval.mockResolvedValueOnce([1, -1]);
+    const before = Date.now();
+
+    const result = await rateLimitService.checkRateLimit('expiring:user', {
+      maxRequests: 3,
+      windowSeconds: 30,
+    });
+
+    expect(result.allowed).toBe(true);
+    expect(result.currentCount).toBe(1);
+    expect(result.resetTime.getTime()).toBeGreaterThanOrEqual(before + 29_000);
+    expect(result.resetTime.getTime()).toBeLessThanOrEqual(Date.now() + 31_000);
+  });
+
+  it('allows requests again once the counter expires and is recreated', async () => {
+    const config = { maxRequests: 2, windowSeconds: 10 };
+    // Window is exhausted ...
+    mockEval.mockResolvedValueOnce([2, 1]);
+    const blocked = await rateLimitService.checkRateLimit('expiry:user', config);
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.remaining).toBe(0);
+
+    // ... then the key expires in Redis and the next increment starts at 1.
+    mockEval.mockResolvedValueOnce([1, 10]);
+    const afterExpiry = await rateLimitService.checkRateLimit('expiry:user', config);
+    expect(afterExpiry.allowed).toBe(true);
+    expect(afterExpiry.currentCount).toBe(1);
+    expect(afterExpiry.remaining).toBe(1);
+  });
 });

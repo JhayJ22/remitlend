@@ -73,6 +73,7 @@ const config: Config = {
       setupFilesAfterEnv: ['<rootDir>/src/tests/jest.setup.js'],
       moduleFileExtensions: ['ts', 'js', 'json', 'node'],
       // Bounded execution: fail fast on hangs so outages cannot stall CI.
+
       transform: {
         '^.+\\.(ts|tsx)$': [
           'ts-jest',

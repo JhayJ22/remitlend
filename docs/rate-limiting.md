@@ -28,11 +28,26 @@ When a request arrives:
 
 **Benefit:** Accurate counting without memory bloat; old entries auto-expire via Redis TTL.
 
+## Tiers
+
+Every request is classified into one of three distributed (Redis sliding-window) tiers by the global middleware in `backend/src/app.ts` (`distributedTieredRateLimiter`):
+
+| Tier | Selection | Key | Limit | Window |
+|------|-----------|-----|-------|--------|
+| Per-IP (unauthenticated) | No API key and no valid JWT | `ratelimit:ip:<ip>` | 100 | 15 min |
+| Per-user JWT | Valid `Authorization: Bearer <jwt>` | `ratelimit:user:<publicKey>` | 50 | 1 min |
+| Per-API-key | `x-api-key` header or `rlk_` bearer key | `ratelimit:api-key:<sha256(key)>` | 300 | 1 min |
+
+API keys are hashed before they become Redis keys, so raw secrets are never stored in Redis. Route-specific limiters (auth, admin, simulation, analytics) are also `DistributedRateLimiter` instances so no production route uses an in-memory counter.
+
 ## Rate Limit Headers
 
-Every response includes three headers:
+Every response includes the `X-RateLimit-*` headers (and their standard `RateLimit-*` aliases):
 
 ```http
+X-RateLimit-Limit: 50
+X-RateLimit-Remaining: 42
+X-RateLimit-Reset: 1690000060
 RateLimit-Limit: 50
 RateLimit-Remaining: 42
 RateLimit-Reset: 1690000060
@@ -40,7 +55,7 @@ RateLimit-Reset: 1690000060
 
 - `Limit`: max requests per window
 - `Remaining`: requests left in current window
-- `Reset`: Unix timestamp when window resets (oldest request + windowMs)
+- `Reset`: Unix timestamp (seconds) when the window resets (oldest request + windowMs)
 
 When rate-limited (429), also includes:
 
@@ -52,13 +67,17 @@ Client should retry after 12 seconds.
 
 ## Default Limits
 
-| Endpoint | Limit | Window |
+| Endpoint / tier | Limit | Window |
 |----------|-------|--------|
-| Global (all IPs) | 100 | 15 min |
-| Per-user operations | 50 | 1 min |
-| Loan operations | 20 | 1 min |
-| Auth (login, challenge) | 10 | 1 min |
-| Simulation endpoints | 5 | 1 min |
+| Per-IP (unauthenticated) tier | 100 | 15 min |
+| Per-user JWT tier | 50 | 1 min |
+| Per-API-key tier | 300 | 1 min |
+| Loan operations | 20 | 1 min per user |
+| Auth (login, challenge, verify) | 5–10 | 1 min per IP |
+| Admin (strict) | 10 | 45 min |
+| Analytics protocol stats | 10 | 1 min per IP |
+| Cohort analytics | 5 | 1 min per user |
+| Simulation endpoints | 5 | 1 min per user |
 
 ## Response Codes
 
@@ -84,6 +103,9 @@ Client should retry after 12 seconds.
 ```http
 HTTP/1.1 429 Too Many Requests
 Retry-After: 12
+X-RateLimit-Limit: 50
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 1690000060
 RateLimit-Limit: 50
 RateLimit-Remaining: 0
 RateLimit-Reset: 1690000060
@@ -209,6 +231,12 @@ Rate limit data is transient (expires hourly), but persistence helps recovery af
 
 ```yaml
 alerts:
+  - name: RateLimiterDegraded
+    expr: max(rate_limit_degraded) > 0
+    annotations:
+      summary: "Redis rate limiter degraded to in-memory fallback"
+      action: "Check Redis connectivity; counters are per-instance until recovery"
+
   - name: HighRateLimitRejections
     expr: rate(rate_limit_429[5m]) > 0.1
     annotations:
@@ -302,22 +330,17 @@ All instances see the same counter via shared Redis.
 
 ### Failover Behavior
 
-If Redis goes down:
+If Redis is unavailable, the limiter does **not** fail open. Each `DistributedRateLimiter` keeps a bounded in-memory sliding-window fallback keyed by the same tier + identifier, enforces the same limits on the local instance, and sets the `rate_limit_degraded` Prometheus gauge to `1` for the affected tier:
 
 ```typescript
 // From distributedRateLimiter.ts
 catch (error) {
-  // Fail open: allow request if Redis is down
-  return {
-    allowed: true,
-    limit: this.max,
-    remaining: this.max,
-    resetAfter: now + this.windowMs,
-  };
+  rateLimitDegradedGauge.labels(this.tier).set(1);
+  return this.checkInMemoryFallback(identifier);
 }
 ```
 
-**Policy:** If Redis is unavailable, rate limits are **not enforced** (fail-safe). Limits resume once Redis recovers.
+When a Redis call succeeds again, the gauge is reset to `0`. Alert on `rate_limit_degraded == 1` and on Redis connection errors so a degraded instance is visible before local counters diverge. This fallback behaviour is covered by `backend/src/__tests__/faultInjection.redis.test.ts`.
 
 ## Compliance Checklist
 

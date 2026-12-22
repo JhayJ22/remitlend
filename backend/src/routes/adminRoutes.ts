@@ -69,7 +69,6 @@ import {
   acknowledgeDiscrepancy,
   exportDiscrepanciesCSV,
 } from '../services/discrepancyLedgerService.js';
-import { listDiscrepancies, acknowledgeDiscrepancy } from '../services/discrepancyLedgerService.js';
 import { analyticsExportManifestService } from '../services/analyticsExportManifestService.js';
 import type { AnalyticsExportRequest } from '../schemas/analyticsExportSchemas.js';
 import breakGlassRoutes from './breakGlassRoutes.js';
@@ -1316,9 +1315,7 @@ router.get(
 );
 
 // ── Secure deletion of cached financial projections (#853) ───────────────
-// ── Secure deletion of cached financial projections (#853) ───────────────────
 
-);
 /**
  * @swagger
  * /admin/cache/projections/{userId}:
@@ -1661,8 +1658,6 @@ router.get(
   requireRoles('admin'),
   verifyEvidenceHandler,
 );
-  verifyEvidenceHandler
-);
 
 /**
  * /admin/recovery-actions:
@@ -1835,9 +1830,7 @@ router.get(
 );
 
 // ── Break-glass emergency access (issue #849) ───────────────────────────
-// ── Break-glass emergency access (issue #849) ────────────────────────────────
 // Mounts all break-glass routes under /admin/break-glass (and v1 equivalent).
-);
 router.use('/', breakGlassRoutes);
 
 // ── Cryptographic erasure (#847) ─────────────────────────────────────────────
@@ -2111,13 +2104,6 @@ router.post(
   requireApiKey('admin:indexer'),
   strictRateLimiter,
   auditLog,
-  redriveDeadLetterWrite,
-);
-  redriveDeadLetterWrite
-);
-
-/**
- *         schema: { type: string, format: uuid }
   redriveDeadLetterWrite,
 );
 
@@ -2459,13 +2445,6 @@ router.post(
   requireApiKey('admin:recovery'),
   strictRateLimiter,
   auditLog,
-  executeRecoveryActionHandler,
-);
-  executeRecoveryActionHandler
-);
-
-/**
- *         schema: { type: string, format: uuid }
   executeRecoveryActionHandler,
 );
 

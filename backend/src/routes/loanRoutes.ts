@@ -857,7 +857,7 @@ router.get(
   requireJwtAuth,
   requireScopes('read:loans'),
   validateParams(borrowerParamSchema),
-  requireWalletOwnership('borrower'),
+  requireWalletOwnership,
   (req, _res, next) => {
     req.params.address = req.params.borrower;
     next();
@@ -870,7 +870,7 @@ router.get(
   requireJwtAuth,
   requireScopes('read:loans'),
   validateParams(borrowerParamSchema),
-  requireWalletOwnership('borrower'),
+  requireWalletOwnership,
   (req, _res, next) => {
     req.params.address = req.params.borrower;
     next();
