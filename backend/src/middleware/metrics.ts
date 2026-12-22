@@ -569,6 +569,13 @@ export const dbPoolRejectedCounter = new client.Counter({
 });
 
 
+export const webhookDeadLetterReprocessedCounter = new client.Counter({
+  name: 'webhook_dead_letter_reprocessed_total',
+  help: 'Dead-lettered webhook deliveries reprocessed by operators, labeled by webhook and event type.',
+  labelNames: ['webhook_id', 'event_type'] as const,
+  registers: [metricsRegistry],
+});
+
 export const webhookUncertifiedConsumersGauge = new client.Gauge({
   name: 'webhook_uncertified_consumers_total',
   help: 'Total number of active webhook consumers lacking verified certification',

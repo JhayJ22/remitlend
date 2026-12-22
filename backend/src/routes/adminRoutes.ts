@@ -27,6 +27,11 @@ import {
   updateWebhookSubscription,
 } from '../controllers/indexerController.js';
 import {
+  listWebhookDeadLetterQueue,
+  reprocessWebhookDeadLetter,
+  bulkReprocessWebhookDeadLetters,
+} from '../controllers/webhookDeadLetterController.js';
+import {
   listLoanDisputes,
   resolveLoanDispute,
   getLoanDispute,
@@ -69,7 +74,6 @@ import {
   acknowledgeDiscrepancy,
   exportDiscrepanciesCSV,
 } from '../services/discrepancyLedgerService.js';
-import { listDiscrepancies, acknowledgeDiscrepancy } from '../services/discrepancyLedgerService.js';
 import { analyticsExportManifestService } from '../services/analyticsExportManifestService.js';
 import type { AnalyticsExportRequest } from '../schemas/analyticsExportSchemas.js';
 import breakGlassRoutes from './breakGlassRoutes.js';
@@ -892,6 +896,137 @@ router.post(
 
 /**
  * @swagger
+ * /admin/webhooks/dead-letter:
+ *   get:
+ *     summary: List dead-lettered webhook deliveries (paginated)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 100
+ *         description: Page size (default 50, max 100)
+ *       - in: query
+ *         name: page
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *         description: 1-based page number (default 1)
+ *       - in: query
+ *         name: offset
+ *         schema:
+ *           type: integer
+ *           minimum: 0
+ *         description: Optional row offset (overrides page)
+ *     responses:
+ *       200:
+ *         description: Paginated dead-letter deliveries
+ *       401:
+ *         description: Authentication required
+ *       403:
+ *         description: Admin role required
+ */
+router.get(
+  '/webhooks/dead-letter',
+  requireJwtAuth,
+  requireRoles('admin'),
+  asyncHandler(listWebhookDeadLetterQueue),
+);
+
+/**
+ * @swagger
+ * /admin/webhooks/dead-letter/bulk-reprocess:
+ *   post:
+ *     summary: Reprocess up to 100 dead-lettered webhook deliveries
+ *     description: >-
+ *       Requeues every matching delivery with a fresh retry schedule. Requires an
+ *       Idempotency-Key header; repeated requests are safely deduplicated.
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: header
+ *         name: Idempotency-Key
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [ids]
+ *             properties:
+ *               ids:
+ *                 type: array
+ *                 maxItems: 100
+ *                 items:
+ *                   type: integer
+ *     responses:
+ *       202:
+ *         description: Bulk reprocess result
+ *       400:
+ *         description: Invalid or oversized id list
+ *       409:
+ *         description: Idempotency conflict
+ */
+router.post(
+  '/webhooks/dead-letter/bulk-reprocess',
+  requireJwtAuth,
+  requireRoles('admin'),
+  strictRateLimiter,
+  auditLog,
+  idempotency,
+  asyncHandler(bulkReprocessWebhookDeadLetters),
+);
+
+/**
+ * @swagger
+ * /admin/webhooks/dead-letter/{id}/reprocess:
+ *   post:
+ *     summary: Reprocess one dead-lettered webhook delivery
+ *     description: >-
+ *       Moves the delivery back to the active queue with a fresh retry schedule and
+ *       increments the delivery generation. Requires an Idempotency-Key header.
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: integer
+ *       - in: header
+ *         name: Idempotency-Key
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       202:
+ *         description: Delivery reprocessed
+ *       400:
+ *         description: Invalid id
+ *       409:
+ *         description: Delivery is not dead-lettered
+ */
+router.post(
+  '/webhooks/dead-letter/:id/reprocess',
+  requireJwtAuth,
+  requireRoles('admin'),
+  strictRateLimiter,
+  auditLog,
+  idempotency,
+  asyncHandler(reprocessWebhookDeadLetter),
+);
+
+/**
+ * @swagger
  * /admin/discrepancies:
  *   get:
  *     summary: Read-only view of the reconciliation discrepancy ledger
@@ -1316,9 +1451,7 @@ router.get(
 );
 
 // ── Secure deletion of cached financial projections (#853) ───────────────
-// ── Secure deletion of cached financial projections (#853) ───────────────────
 
-);
 /**
  * @swagger
  * /admin/cache/projections/{userId}:
@@ -1661,8 +1794,6 @@ router.get(
   requireRoles('admin'),
   verifyEvidenceHandler,
 );
-  verifyEvidenceHandler
-);
 
 /**
  * /admin/recovery-actions:
@@ -1835,9 +1966,7 @@ router.get(
 );
 
 // ── Break-glass emergency access (issue #849) ───────────────────────────
-// ── Break-glass emergency access (issue #849) ────────────────────────────────
 // Mounts all break-glass routes under /admin/break-glass (and v1 equivalent).
-);
 router.use('/', breakGlassRoutes);
 
 // ── Cryptographic erasure (#847) ─────────────────────────────────────────────
@@ -2111,13 +2240,6 @@ router.post(
   requireApiKey('admin:indexer'),
   strictRateLimiter,
   auditLog,
-  redriveDeadLetterWrite,
-);
-  redriveDeadLetterWrite
-);
-
-/**
- *         schema: { type: string, format: uuid }
   redriveDeadLetterWrite,
 );
 
@@ -2459,13 +2581,6 @@ router.post(
   requireApiKey('admin:recovery'),
   strictRateLimiter,
   auditLog,
-  executeRecoveryActionHandler,
-);
-  executeRecoveryActionHandler
-);
-
-/**
- *         schema: { type: string, format: uuid }
   executeRecoveryActionHandler,
 );
 

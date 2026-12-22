@@ -50,8 +50,10 @@ export const swaggerSpec = swaggerJSDoc({
   apis: [
     path.join(cwd, 'src/routes/**/*.{ts,js}'),
     path.join(cwd, 'src/controllers/**/*.{ts,js}'),
+    path.join(cwd, 'src/swagger/**/*.{ts,js}'),
     path.join(cwd, 'dist/src/routes/**/*.js'),
     path.join(cwd, 'dist/src/controllers/**/*.js'),
+    path.join(cwd, 'dist/src/swagger/**/*.js'),
   ],
 });
 

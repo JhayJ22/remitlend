@@ -565,6 +565,85 @@ export class WebhookService {
   }
 
   /**
+   * Paginated dead-letter listing for the operator reprocessing API (#748).
+   * Uses a window count so the total comes from the same query.
+   */
+  static async listDeadLettersPage(
+    limit: number,
+    offset: number,
+  ): Promise<{ deliveries: Array<Record<string, unknown>>; total: number }> {
+    const result = await query(
+      `SELECT id, subscription_id, event_id, event_type, attempt_count, delivery_generation,
+              last_status_code, dead_letter_reason, dead_lettered_at,
+              last_redriven_at, last_redriven_by,
+              COUNT(*) OVER() AS total_count
+       FROM webhook_deliveries
+       WHERE dead_lettered_at IS NOT NULL AND delivered_at IS NULL
+       ORDER BY dead_lettered_at DESC, id DESC
+       LIMIT $1 OFFSET $2`,
+      [limit, offset],
+    );
+    const rows = result.rows as Array<Record<string, unknown>>;
+    const total = Number(rows[0]?.total_count ?? 0);
+    const deliveries = rows.map(({ total_count: _total, ...row }) => row);
+    return { deliveries, total };
+  }
+
+  /**
+   * Reprocess one or more dead-lettered deliveries (#748).
+   *
+   * Single conditional UPDATE so only IDs that are still dead-lettered are
+   * moved back to the active queue with a fresh retry schedule (immediate next
+   * attempt, retry count reset, generation bumped). Already-active or missing
+   * IDs are ignored, which makes repeated calls idempotent.
+   */
+  static async reprocessDeadLetters(
+    deliveryIds: number[],
+    actor: string,
+  ): Promise<
+    Array<{
+      deliveryId: number;
+      eventId: string;
+      eventType: string;
+      webhookId: string;
+      generation: number;
+    }>
+  > {
+    if (deliveryIds.length === 0) return [];
+    const now = new Date();
+    const result = await query(
+      `UPDATE webhook_deliveries
+       SET dead_lettered_at = NULL,
+           dead_letter_reason = NULL,
+           attempt_count = 0,
+           delivery_generation = delivery_generation + 1,
+           next_retry_at = $2,
+           last_redriven_at = $2,
+           last_redriven_by = $3,
+           updated_at = $2
+       WHERE id = ANY($1::int[])
+         AND dead_lettered_at IS NOT NULL
+         AND delivered_at IS NULL
+       RETURNING id, event_id, event_type, subscription_id, delivery_generation`,
+      [deliveryIds, now, actor],
+    );
+    const rows = result.rows as Array<{
+      id: number;
+      event_id: string;
+      event_type: string;
+      subscription_id: number;
+      delivery_generation: number;
+    }>;
+    return rows.map((row) => ({
+      deliveryId: Number(row.id),
+      eventId: String(row.event_id),
+      eventType: String(row.event_type),
+      webhookId: String(row.subscription_id),
+      generation: Number(row.delivery_generation),
+    }));
+  }
+
+  /**
    * Re-drives a dead-lettered delivery. Only the delivery ID is accepted: the
    * target URL comes from the stored subscription and the payload/event ID are
    * untouched. The state transition is a single conditional UPDATE so duplicate

@@ -3,6 +3,7 @@ import { getTranslations } from "next-intl/server";
 import Link from "next/link";
 import { LanguageSwitcher } from "../../components/global_ui/LanguageSwitcher";
 import { ShieldCheck } from "lucide-react";
+import { DeadLetterBadge } from "./DeadLetterBadge";
 
 interface AdminLayoutProps {
   children: ReactNode;
@@ -24,6 +25,7 @@ export default async function AdminLayout({ children }: AdminLayoutProps) {
             <Link className="underline underline-offset-4" href="/admin/translations">
               {t("translationsReview")}
             </Link>
+            <DeadLetterBadge />
           </div>
           <LanguageSwitcher />
         </div>

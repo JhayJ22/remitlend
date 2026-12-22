@@ -73,6 +73,12 @@ export const idempotencyMiddleware = async (
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
+  // Dead-letter reprocess endpoints run their own idempotency middleware after
+  // authentication/authorization so unauthenticated requests still get 401/403.
+  if (req.path.startsWith('/api/admin/webhooks/dead-letter') || req.path.startsWith('/api/v1/admin/webhooks/dead-letter')) {
+    return next();
+  }
+
   const key = req.header('Idempotency-Key');
   const isWriteOperation = WRITE_METHODS.has(req.method);
 
