@@ -61,7 +61,7 @@
     "express-rate-limit": "^8.2.1",
     "graphql": "^17.0.2",
     "graphql-tools": "^9.0.34",
-    "helmet": "^8.1.0",
+    "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.3",
     "node-cron": "^4.2.1",
     "node-pg-migrate": "^8.0.4",
