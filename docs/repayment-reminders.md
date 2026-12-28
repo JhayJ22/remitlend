@@ -9,7 +9,7 @@ Borrowers can configure repayment reminder delivery (in-app/email/SMS), lead tim
 ## API
 
 ### `GET /api/notifications/preferences` (also `/api/v1/notifications/preferences`)
-Returns the authenticated user's notification/reminder preferences. The first read lazily initializes a preferences row with safe defaults (consent off), so no external reminder is ever sent before opt-in.
+Returns the authenticated user's notification/reminder preferences. Reads are side-effect free and fall back to safe defaults (consent off) when no profile/preferences row exists, so no external reminder is ever sent before opt-in.
 
 Response fields (additive):
 - `inAppEnabled` (boolean) – in-app channel enabled.
@@ -66,6 +66,6 @@ Compatibility: additive columns/table only; no financial columns or loan/payment
 ## Validation evidence (local)
 
 - `cd backend && npm test -- --selectProjects unit --forceExit --runInBand --runTestsByPath src/__tests__/notificationPreferences.test.ts src/services/__tests__/reminderService.test.ts src/services/__tests__/notificationService.test.ts` — 3 suites, 25 tests passed.
-- `cd backend && npm test -- --selectProjects unit --forceExit --runTestsByPath src/__tests__/notificationDigest.test.ts` — passed.
+- `cd backend && npm test -- --selectProjects unit --forceExit --runInBand --runTestsByPath src/__tests__/notificationDigest.test.ts src/tests/notificationCleanup.test.ts src/__tests__/faultInjection.sendgrid.test.ts src/__tests__/faultInjection.twilio.test.ts` — 4 suites, 19 tests passed.
 - `cd backend && npm run typecheck` — no diagnostics in files touched by this change (pre-existing diagnostics elsewhere in the tree are unchanged).
-- Frontend: `cd frontend && npm run typecheck` and `npm test -- settings/page.test.tsx` (when dependencies are installed).
+- Frontend: `cd frontend && npm run typecheck` reports no diagnostics in `src/app/[locale]/settings/page.tsx` or the changed lines of `src/app/hooks/useApi.ts`; pre-existing upstream syntax errors in `messages/*.json` and `useApi.ts:2191` and a `next/jest` config error block a clean frontend typecheck/test run on `upstream/main` too.
