@@ -206,7 +206,7 @@ jobs:
           echo "wasm-hash=${WASM_HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Upload comparison evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-comparison-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: release-evidence/${{ github.run_id }}-${{ github.run_attempt }}/comparison.json
@@ -449,7 +449,7 @@ jobs:
           cosign sign-blob --yes --output-signature "${ATTESTATION_PATH}.sig" "${ATTESTATION_PATH}"
 
       - name: Upload deployment attestation
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: deployment-attestation-${{ github.ref_name }}
           path: |
