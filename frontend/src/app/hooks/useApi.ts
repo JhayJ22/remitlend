@@ -1562,8 +1562,16 @@ export function useNotifications(
 export interface NotificationPreferences {
   emailEnabled: boolean;
   smsEnabled: boolean;
+  inAppEnabled: boolean;
   phone: string | null;
   perTypeOverrides: Record<string, boolean>;
+  digestFrequency?: "off" | "daily" | "weekly";
+  reminderLeadHours: number[];
+  quietHoursStartMinutes: number | null;
+  quietHoursEndMinutes: number | null;
+  quietHoursTimezone: string;
+  reminderConsent: boolean;
+  reminderConsentAt: string | null;
 }
 
 export function useNotificationPreferences(

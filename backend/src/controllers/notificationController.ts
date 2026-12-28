@@ -172,10 +172,22 @@ export const updateNotificationPreferences = asyncHandler(async (req: Request, r
     throw AppError.badRequest('Phone is required when SMS notifications are enabled');
   }
 
+  // Saving channels with reminderConsent=false is allowed; the dispatcher
+  // will not send any reminder until consent is granted.
+  // Normalize lead hours (unique, sorted)
+  const reminderLeadHours = Array.from(new Set(parsed.reminderLeadHours)).sort((a, b) => a - b);
+
   const preferences = await notificationService.updateNotificationPreferences(userId, {
     emailEnabled: parsed.emailEnabled,
     smsEnabled: parsed.smsEnabled,
+    inAppEnabled: parsed.inAppEnabled,
     phone,
+    ...(parsed.perTypeOverrides !== undefined ? { perTypeOverrides: parsed.perTypeOverrides } : {}),
+    reminderLeadHours,
+    quietHoursStartMinutes: parsed.quietHoursStartMinutes ?? null,
+    quietHoursEndMinutes: parsed.quietHoursEndMinutes ?? null,
+    quietHoursTimezone: parsed.quietHoursTimezone || 'UTC',
+    reminderConsent: parsed.reminderConsent,
   });
 
   res.json(preferences);

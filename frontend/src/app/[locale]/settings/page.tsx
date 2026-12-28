@@ -60,6 +60,12 @@ interface NotificationPrefs {
   sms: boolean;
   inApp: boolean;
   phone: string;
+  reminderLeadHours: number[];
+  quietHoursEnabled: boolean;
+  quietHoursStart: string; // HH:MM
+  quietHoursEnd: string;   // HH:MM
+  quietHoursTimezone: string;
+  reminderConsent: boolean;
 }
 
 // ─── Section navigation ───────────────────────────────────────────────────────
@@ -333,6 +339,26 @@ function WalletSection() {
 
 // ─── Notifications section ────────────────────────────────────────────────────
 
+const LEAD_HOUR_OPTIONS = [1, 6, 12, 24, 48, 72, 168] as const;
+
+function minutesToTimeString(mins: number): string {
+  const h = Math.floor(mins / 60).toString().padStart(2, '0');
+  const m = (mins % 60).toString().padStart(2, '0');
+  return `${h}:${m}`;
+}
+function timeStringToMinutes(value: string): number {
+  const [h, m] = value.split(':').map((n) => Number(n));
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return 0;
+  return Math.max(0, Math.min(1439, h * 60 + m));
+}
+function detectedTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
 function NotificationsSection() {
   const { data, isLoading, error } = useNotificationPreferences();
   const updateNotificationPreferences = useUpdateNotificationPreferences();
@@ -346,6 +372,12 @@ function NotificationsSection() {
     sms: false,
     inApp: true,
     phone: "",
+    reminderLeadHours: [24],
+    quietHoursEnabled: false,
+    quietHoursStart: "22:00",
+    quietHoursEnd: "07:00",
+    quietHoursTimezone: detectedTimezone(),
+    reminderConsent: false,
   });
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -361,7 +393,16 @@ function NotificationsSection() {
       ...current,
       email: data.emailEnabled,
       sms: data.smsEnabled,
+      inApp: data.inAppEnabled ?? true,
       phone: data.phone ?? "",
+      reminderLeadHours: data.reminderLeadHours?.length ? data.reminderLeadHours : [24],
+      quietHoursEnabled: data.quietHoursStartMinutes != null && data.quietHoursEndMinutes != null,
+      quietHoursStart:
+        data.quietHoursStartMinutes != null ? minutesToTimeString(data.quietHoursStartMinutes) : current.quietHoursStart,
+      quietHoursEnd:
+        data.quietHoursEndMinutes != null ? minutesToTimeString(data.quietHoursEndMinutes) : current.quietHoursEnd,
+      quietHoursTimezone: data.quietHoursTimezone || current.quietHoursTimezone || 'UTC',
+      reminderConsent: Boolean(data.reminderConsent),
     }));
     // Reset save feedback when fresh server preferences replace the editable form state.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -402,12 +443,27 @@ function NotificationsSection() {
       }
     }
 
+    if (prefs.reminderConsent && prefs.reminderLeadHours.length === 0) {
+      setSaveError("Select at least one reminder lead time.");
+      return;
+    }
+    if (prefs.quietHoursEnabled && prefs.quietHoursStart === prefs.quietHoursEnd) {
+      setSaveError("Quiet hours start and end must be different.");
+      return;
+    }
+
     updateNotificationPreferences.mutate(
       {
         emailEnabled: prefs.email,
         smsEnabled: prefs.sms,
+        inAppEnabled: prefs.inApp,
         phone: phone || null,
         perTypeOverrides,
+        reminderLeadHours: prefs.reminderLeadHours,
+        quietHoursStartMinutes: prefs.quietHoursEnabled ? timeStringToMinutes(prefs.quietHoursStart) : null,
+        quietHoursEndMinutes: prefs.quietHoursEnabled ? timeStringToMinutes(prefs.quietHoursEnd) : null,
+        quietHoursTimezone: prefs.quietHoursTimezone || 'UTC',
+        reminderConsent: prefs.reminderConsent,
       },
       {
         onSuccess: () => {
@@ -474,6 +530,79 @@ function NotificationsSection() {
           {phoneError && (
             <p className="mt-1 text-sm text-red-600 dark:text-red-400">{phoneError}</p>
           )}
+        </div>
+
+        <div className="space-y-3 pt-2">
+          <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500 pb-1">
+            Repayment reminders
+          </p>
+          <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 p-4 space-y-4">
+            <Toggle
+              checked={prefs.reminderConsent}
+              onChange={() => toggle("reminderConsent")}
+              label="I consent to repayment reminders"
+              description="Reminders are sent only with consent. Withdrawing consent stops future reminders; it never changes loan or payment state."
+            />
+            <div>
+              <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">Lead times</p>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 mb-2">
+                When to remind you before a repayment is due. Each obligation/channel/lead-time is sent once (deduped).
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {LEAD_HOUR_OPTIONS.map((hours) => {
+                  const active = prefs.reminderLeadHours.includes(hours);
+                  return (
+                    <button
+                      key={hours}
+                      type="button"
+                      onClick={() =>
+                        setPrefs((p) => {
+                          const has = p.reminderLeadHours.includes(hours);
+                          const next = has
+                            ? p.reminderLeadHours.filter((h) => h !== hours)
+                            : [...p.reminderLeadHours, hours].sort((a, b) => a - b);
+                          return { ...p, reminderLeadHours: next };
+                        })
+                      }
+                      className={`rounded-full px-3 py-1.5 text-xs font-semibold border transition-colors ${
+                        active
+                          ? "bg-indigo-600 text-white border-indigo-600"
+                          : "bg-white text-zinc-700 border-zinc-300 hover:bg-zinc-50 dark:bg-zinc-950 dark:text-zinc-300 dark:border-zinc-700"
+                      }`}
+                      aria-pressed={active}
+                    >
+                      {hours >= 24 ? `${hours / 24}d` : `${hours}h`} before
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="space-y-2">
+              <Toggle
+                checked={prefs.quietHoursEnabled}
+                onChange={() => toggle("quietHoursEnabled")}
+                label="Quiet hours"
+                description="Pause reminder delivery during local quiet hours. Delivery resumes after the window; no duplicate reminders are sent."
+              />
+              {prefs.quietHoursEnabled && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="text-sm text-zinc-700 dark:text-zinc-300">
+                    <span className="block text-xs mb-1">Start</span>
+                    <input type="time" value={prefs.quietHoursStart} onChange={(e) => setPrefs((p) => ({ ...p, quietHoursStart: e.target.value }))} className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950" />
+                  </label>
+                  <label className="text-sm text-zinc-700 dark:text-zinc-300">
+                    <span className="block text-xs mb-1">End</span>
+                    <input type="time" value={prefs.quietHoursEnd} onChange={(e) => setPrefs((p) => ({ ...p, quietHoursEnd: e.target.value }))} className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950" />
+                  </label>
+                  <label className="text-sm text-zinc-700 dark:text-zinc-300">
+                    <span className="block text-xs mb-1">Timezone (IANA)</span>
+                    <input type="text" value={prefs.quietHoursTimezone} onChange={(e) => setPrefs((p) => ({ ...p, quietHoursTimezone: e.target.value }))} placeholder="e.g. Africa/Lagos" className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-950" />
+                  </label>
+                </div>
+              )}
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">Delivery failures are recorded and never change loan or payment state.</p>
+            </div>
+          </div>
         </div>
 
         <div className="space-y-2">

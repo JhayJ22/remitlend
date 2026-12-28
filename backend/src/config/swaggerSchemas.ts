@@ -443,6 +443,7 @@ export const swaggerSchemas = {
     properties: {
       emailEnabled: { type: 'boolean', example: true },
       smsEnabled: { type: 'boolean', example: false },
+      inAppEnabled: { type: 'boolean', example: true },
       phone: {
         type: 'string',
         nullable: true,
@@ -452,8 +453,18 @@ export const swaggerSchemas = {
         type: 'object',
         additionalProperties: { type: 'boolean' },
       },
+      reminderLeadHours: {
+        type: 'array',
+        items: { type: 'integer', enum: [1, 6, 12, 24, 48, 72, 168] },
+        example: [24, 72],
+      },
+      quietHoursStartMinutes: { type: 'integer', nullable: true, minimum: 0, maximum: 1439, example: 1320 },
+      quietHoursEndMinutes: { type: 'integer', nullable: true, minimum: 0, maximum: 1439, example: 420 },
+      quietHoursTimezone: { type: 'string', example: 'Africa/Lagos' },
+      reminderConsent: { type: 'boolean', example: true },
+      reminderConsentAt: { type: 'string', format: 'date-time', nullable: true },
     },
-    required: ['emailEnabled', 'smsEnabled', 'phone', 'perTypeOverrides'],
+    required: ['emailEnabled', 'smsEnabled', 'inAppEnabled', 'phone', 'perTypeOverrides', 'reminderLeadHours', 'quietHoursStartMinutes', 'quietHoursEndMinutes', 'quietHoursTimezone', 'reminderConsent', 'reminderConsentAt'],
   },
   EventConnectionCounts: {
     type: 'object',
