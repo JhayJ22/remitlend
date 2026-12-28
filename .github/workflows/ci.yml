@@ -10,7 +10,7 @@ jobs:
     name: Environment configuration ownership check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify configuration ownership map, schemas, and docs are in sync
         run: |
