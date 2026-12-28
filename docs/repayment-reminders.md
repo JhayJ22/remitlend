@@ -8,8 +8,8 @@ Borrowers can configure repayment reminder delivery (in-app/email/SMS), lead tim
 
 ## API
 
-### `GET /api/notifications/preferences`
-Returns the authenticated user's notification/reminder preferences.
+### `GET /api/notifications/preferences` (also `/api/v1/notifications/preferences`)
+Returns the authenticated user's notification/reminder preferences. The first read lazily initializes a preferences row with safe defaults (consent off), so no external reminder is ever sent before opt-in.
 
 Response fields (additive):
 - `inAppEnabled` (boolean) – in-app channel enabled.
@@ -22,8 +22,8 @@ Response fields (additive):
 - `reminderConsent` (boolean) – explicit consent to receive repayment reminders.
 - `reminderConsentAt` (string|null) – when consent was granted.
 
-### `PUT /api/notifications/preferences`
-Validates and stores preferences for the authenticated user (`requireJwtAuth`). No cross-user access.
+### `PUT /api/notifications/preferences` (also `/api/v1/notifications/preferences`)
+Validates and stores preferences for the authenticated user (`requireJwtAuth`). No cross-user access. Requires an `Idempotency-Key` header like all write endpoints; invalid input is rejected before any database write.
 
 Validation / failure behavior:
 - `phone` must be E.164-like when provided.
@@ -47,9 +47,11 @@ Validation / failure behavior:
 
 Migration: `backend/migrations/1810000000000_repayment-reminder-settings.js`
 - Adds to `user_notification_preferences`: `in_app_enabled`, `reminder_lead_hours`, `quiet_hours_start/end/timezone`, `reminder_consent(_at)`.
-- Creates `reminder_dispatches` dedupe/ledger table.
+- Enforces lead-hour allow-list (`1,6,12,24,48,72,168`, non-empty) and quiet-hour range (`0..1439`, start != end) via CHECK constraints.
+- Backfills `user_notification_preferences` rows from existing `user_profiles` channel settings so legacy email/SMS/phone preferences are preserved; consent still defaults to `false`.
+- Creates `reminder_dispatches` dedupe/ledger table with `status` in `pending | sent | skipped_quiet_hours | skipped_no_consent | failed` and a unique key on `(user_id, obligation_type, obligation_id, channel, lead_hours)`.
 
-Compatibility: additive columns/table; existing rows default to consent=false and 24h lead.
+Compatibility: additive columns/table only; no financial columns or loan/payment state are altered. Existing users keep their stored channel settings and default to consent=false and 24h lead. The migration is reversible via `down`.
 
 ## Scheduler
 
@@ -57,11 +59,13 @@ Compatibility: additive columns/table; existing rows default to consent=false an
 
 ## Tests
 
-- `backend/src/services/__tests__/reminderService.test.ts` covers dedupe, consent gating, and failure-not-throwing behavior.
-- Existing notification service tests remain valid.
+- `backend/src/services/__tests__/reminderService.test.ts` covers lead-hour normalization, quiet-hour windows (including midnight crossover), dedupe, consent gating, exact integer stroop amounts beyond `Number.MAX_SAFE_INTEGER`, dispatch-ledger reservation failures, and channel-send failure isolation.
+- `backend/src/__tests__/notificationPreferences.test.ts` covers defaults, valid/invalid payload boundaries (phone, lead hours, quiet hours, timezone), wallet scoping, authentication, and `Idempotency-Key` requirements.
+- `backend/src/services/__tests__/notificationService.test.ts` covers preference persistence and digest behavior.
 
 ## Validation evidence (local)
 
-- `cd backend && npm test -- --selectProjects unit --forceExit --runTestsByPath src/__tests__/notificationPreferences.test.ts src/services/__tests__/reminderService.test.ts src/services/__tests__/notificationService.test.ts` — 3 suites, 23 tests passed.
-- `cd backend && npm run typecheck` — no diagnostics in files touched by this change (pre-existing diagnostics elsewhere in the tree are unchanged).
+- `cd backend && npm test -- --selectProjects unit --forceExit --runInBand --runTestsByPath src/__tests__/notificationPreferences.test.ts src/services/__tests__/reminderService.test.ts src/services/__tests__/notificationService.test.ts` — 3 suites, 25 tests passed.
 - `cd backend && npm test -- --selectProjects unit --forceExit --runTestsByPath src/__tests__/notificationDigest.test.ts` — passed.
+- `cd backend && npm run typecheck` — no diagnostics in files touched by this change (pre-existing diagnostics elsewhere in the tree are unchanged).
+- Frontend: `cd frontend && npm run typecheck` and `npm test -- settings/page.test.tsx` (when dependencies are installed).

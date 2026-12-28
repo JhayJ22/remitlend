@@ -51,8 +51,14 @@ export const updateNotificationPreferencesSchema = z
         path: ['quietHoursEndMinutes'],
       });
     }
-    if (val.smsEnabled && !val.phone) {
-      // controller also enforces; keep schema message clear
+    // Controller enforces the same rule; validating here keeps the schema
+    // self-contained for any other caller.
+    if (val.smsEnabled && !val.phone?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Phone is required when SMS notifications are enabled',
+        path: ['phone'],
+      });
     }
     // Validate IANA-ish timezone by attempting resolution.
     try {

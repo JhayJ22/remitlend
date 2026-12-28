@@ -175,13 +175,63 @@ describe('notification preferences endpoints', () => {
     expect(mockQuery).not.toHaveBeenCalled();
   });
 
-  it('requires authentication', async () => {
-    const response = await request(app)
+  it('rejects out-of-range and equal quiet-hour boundaries without writing', async () => {
+    const auth = bearer('GTESTUSER6666666666666666666666666666666666666666666666666');
+    const responses = await Promise.all([
+      request(app).put('/api/notifications/preferences').set(auth).set('Idempotency-Key', 'idem-qh-neg').send({
+        emailEnabled: false, smsEnabled: false,
+        quietHoursStartMinutes: -1, quietHoursEndMinutes: 420,
+      }),
+      request(app).put('/api/notifications/preferences').set(auth).set('Idempotency-Key', 'idem-qh-high').send({
+        emailEnabled: false, smsEnabled: false,
+        quietHoursStartMinutes: 1320, quietHoursEndMinutes: 1440,
+      }),
+      request(app).put('/api/notifications/preferences').set(auth).set('Idempotency-Key', 'idem-qh-equal').send({
+        emailEnabled: false, smsEnabled: false,
+        quietHoursStartMinutes: 1320, quietHoursEndMinutes: 1320,
+      }),
+    ]);
+    responses.forEach((r) => expect(r.status).toBe(400));
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('scopes preference reads and writes to the authenticated wallet', async () => {
+    const walletA = 'GTESTUSERA00000000000000000000000000000000000000000000000000';
+    const walletB = 'GTESTUSERB00000000000000000000000000000000000000000000000000';
+    mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
+
+    await request(app)
+      .put('/api/notifications/preferences')
+      .set(bearer(walletA))
+      .set('Idempotency-Key', 'idem-scope-a')
+      .send({ emailEnabled: true, smsEnabled: false, reminderConsent: true });
+
+    await request(app)
+      .get('/api/notifications/preferences')
+      .set(bearer(walletB));
+
+    const writeCalls = mockQuery.mock.calls.filter((c) =>
+      /INSERT INTO user_notification_preferences|UPDATE user_profiles/.test(String(c[0])),
+    );
+    expect(writeCalls.length).toBeGreaterThan(0);
+    expect(writeCalls.every((c) => c[1]?.[0] === walletA)).toBe(true);
+    expect(writeCalls.some((c) => c[1]?.[0] === walletB)).toBe(false);
+  });
+
+  it('requires authentication and an Idempotency-Key for writes', async () => {
+    const unauthenticated = await request(app)
       .put('/api/notifications/preferences')
       .set('Idempotency-Key', 'idem-prefs-unauth')
       .send({
         emailEnabled: false, smsEnabled: false,
       });
-    expect(response.status).toBe(401);
+    expect(unauthenticated.status).toBe(401);
+
+    const missingKey = await request(app)
+      .put('/api/notifications/preferences')
+      .set(bearer('GTESTUSER7777777777777777777777777777777777777777777777777'))
+      .send({ emailEnabled: false, smsEnabled: false });
+    expect(missingKey.status).toBe(400);
+    expect(mockQuery).not.toHaveBeenCalled();
   });
 });

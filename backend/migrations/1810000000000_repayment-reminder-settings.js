@@ -44,12 +44,30 @@ export const up = (pgm) => {
 
   pgm.addConstraint(
     'user_notification_preferences',
+    'user_notification_preferences_lead_hours_check',
+    {
+      check:
+        'cardinality(reminder_lead_hours) >= 1 AND ' +
+        'reminder_lead_hours <@ ARRAY[1,6,12,24,48,72,168]::integer[]',
+    },
+  );
+
+  pgm.addConstraint(
+    'user_notification_preferences',
     'user_notification_preferences_quiet_hours_range_check',
     {
       check:
         '(quiet_hours_start IS NULL AND quiet_hours_end IS NULL) OR ' +
         '(quiet_hours_start IS NOT NULL AND quiet_hours_end IS NOT NULL AND quiet_hours_start >= 0 AND quiet_hours_start <= 1439 AND quiet_hours_end >= 0 AND quiet_hours_end <= 1439 AND quiet_hours_start <> quiet_hours_end)',
     },
+  );
+
+  // Preserve existing channel settings for profiles that predate preference
+  // rows. Explicit reminder consent stays false until the borrower opts in.
+  pgm.sql(
+    `INSERT INTO user_notification_preferences (user_id, email_enabled, sms_enabled, phone)
+     SELECT public_key, email_enabled, sms_enabled, phone FROM user_profiles
+     ON CONFLICT (user_id) DO NOTHING`,
   );
 
   pgm.createTable('reminder_dispatches', {
@@ -106,6 +124,10 @@ export const up = (pgm) => {
  */
 export const down = (pgm) => {
   pgm.dropTable('reminder_dispatches');
+  pgm.dropConstraint(
+    'user_notification_preferences',
+    'user_notification_preferences_lead_hours_check',
+  );
   pgm.dropConstraint(
     'user_notification_preferences',
     'user_notification_preferences_quiet_hours_range_check',

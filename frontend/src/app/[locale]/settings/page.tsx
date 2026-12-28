@@ -443,13 +443,26 @@ function NotificationsSection() {
       }
     }
 
-    if (prefs.reminderConsent && prefs.reminderLeadHours.length === 0) {
+    if (prefs.reminderLeadHours.length === 0) {
       setSaveError("Select at least one reminder lead time.");
       return;
     }
-    if (prefs.quietHoursEnabled && prefs.quietHoursStart === prefs.quietHoursEnd) {
-      setSaveError("Quiet hours start and end must be different.");
-      return;
+    if (prefs.quietHoursEnabled) {
+      const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+      if (
+        !timePattern.test(prefs.quietHoursStart) ||
+        !timePattern.test(prefs.quietHoursEnd) ||
+        prefs.quietHoursStart === prefs.quietHoursEnd
+      ) {
+        setSaveError("Quiet hours start and end must be valid times and must differ.");
+        return;
+      }
+      try {
+        Intl.DateTimeFormat("en-US", { timeZone: prefs.quietHoursTimezone || "UTC" });
+      } catch {
+        setSaveError("Enter a valid IANA timezone for quiet hours.");
+        return;
+      }
     }
 
     updateNotificationPreferences.mutate(

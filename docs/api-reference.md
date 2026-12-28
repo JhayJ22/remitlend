@@ -2069,6 +2069,73 @@ Authorization: Bearer <JWT_TOKEN>
 
 ---
 
+#### GET /api/v1/notifications/preferences
+
+Get the authenticated user's notification and repayment-reminder preferences. Also available at `/api/notifications/preferences`.
+
+**Headers:**
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+**Response (200 OK):**
+```json
+{
+  "emailEnabled": true,
+  "smsEnabled": false,
+  "inAppEnabled": true,
+  "phone": null,
+  "perTypeOverrides": {},
+  "reminderLeadHours": [24, 72],
+  "quietHoursStartMinutes": 1320,
+  "quietHoursEndMinutes": 420,
+  "quietHoursTimezone": "Africa/Lagos",
+  "reminderConsent": true,
+  "reminderConsentAt": "2026-01-01T00:00:00.000Z"
+}
+```
+
+Defaults for users who have not opted in: `inAppEnabled: true`, `reminderLeadHours: [24]`, quiet hours disabled (`null`/`null`), `quietHoursTimezone: "UTC"`, `reminderConsent: false`, `reminderConsentAt: null`.
+
+---
+
+#### PUT /api/v1/notifications/preferences
+
+Update the authenticated user's notification and repayment-reminder preferences. Also available at `/api/notifications/preferences`.
+
+**Headers:**
+```
+Authorization: Bearer <JWT_TOKEN>
+Idempotency-Key: <UUID>
+```
+
+**Request body (all channel/reminder fields required; `perTypeOverrides` optional):**
+```json
+{
+  "emailEnabled": true,
+  "smsEnabled": false,
+  "inAppEnabled": true,
+  "phone": null,
+  "perTypeOverrides": {},
+  "reminderLeadHours": [24, 72],
+  "quietHoursStartMinutes": 1320,
+  "quietHoursEndMinutes": 420,
+  "quietHoursTimezone": "Africa/Lagos",
+  "reminderConsent": true
+}
+```
+
+**Input constraints:**
+- `reminderLeadHours`: 1–7 unique values from `[1, 6, 12, 24, 48, 72, 168]` (hours before due).
+- `quietHoursStartMinutes` / `quietHoursEndMinutes`: integers `0..1439`; both set or both `null`, and different when set.
+- `quietHoursTimezone`: valid IANA timezone (default `"UTC"`).
+- `smsEnabled: true` requires an E.164-like `phone`.
+- `reminderConsent: true` is explicit opt-in; it is never implied by saving channel settings.
+
+Responses match the GET shape (`reminderConsentAt` is server-managed). Invalid input returns `400` with no writes; missing/reused `Idempotency-Key` returns `400`/`409`; missing/stale auth returns `401`. See [docs/repayment-reminders.md](repayment-reminders.md) for dispatch states, deduplication, and failure semantics.
+
+---
+
 #### POST /api/v1/notifications/{notificationId}/read
 
 Mark a notification as read.
