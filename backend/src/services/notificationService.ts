@@ -40,9 +40,29 @@ interface CreateNotificationParams {
 export interface NotificationPreferences {
   emailEnabled: boolean;
   smsEnabled: boolean;
+  inAppEnabled: boolean;
   phone: string | null;
   perTypeOverrides: Record<string, boolean>;
   digestFrequency?: 'off' | 'daily' | 'weekly';
+  reminderLeadHours: number[];
+  quietHoursStartMinutes: number | null;
+  quietHoursEndMinutes: number | null;
+  quietHoursTimezone: string;
+  reminderConsent: boolean;
+  reminderConsentAt: string | null;
+}
+
+export interface UpdateNotificationPreferencesInput {
+  emailEnabled: boolean;
+  smsEnabled: boolean;
+  inAppEnabled: boolean;
+  phone: string | null;
+  perTypeOverrides?: Record<string, boolean>;
+  reminderLeadHours: number[];
+  quietHoursStartMinutes: number | null;
+  quietHoursEndMinutes: number | null;
+  quietHoursTimezone: string;
+  reminderConsent: boolean;
 }
 
 // ─── SSE subscriber registry ──────────────────────────────────────────────────
@@ -114,7 +134,7 @@ function buildEmailTemplate(
   return templates[type];
 }
 
-async function sendEmail(email: string, message: string, type?: NotificationType): Promise<void> {
+async function sendEmail(email: string, message: string, type?: NotificationType, throwOnFailure = false): Promise<void> {
   const fromEmail = process.env.FROM_EMAIL;
   const maskedEmail = email.replace(/(.{2}).*(@.*)/, '$1***$2');
 
@@ -149,11 +169,12 @@ async function sendEmail(email: string, message: string, type?: NotificationType
     logger.withContext().error(`[Email] SendGrid failed for ${maskedEmail}`, {
       error: error instanceof Error ? error.message : String(error),
     });
+    if (throwOnFailure) throw error;
     // Swallow error — email failure must not break the main flow
   }
 }
 
-async function sendSMS(phone: string, message: string) {
+async function sendSMS(phone: string, message: string, throwOnFailure = false) {
   const maskedPhone = phone.length > 4 ? '+xx...****' + phone.slice(-2) : '****';
   const twilioClient = await getTwilioClient();
   if (!twilioClient || !process.env.TWILIO_PHONE_NUMBER) {
@@ -174,71 +195,138 @@ async function sendSMS(phone: string, message: string) {
     logger.withContext().error(`[SMS] Failed to send to ${maskedPhone}`, {
       error: error instanceof Error ? error.message : String(error),
     });
+    if (throwOnFailure) throw error;
     // Swallow error - don't fail the notification creation
   }
 }
 
 class NotificationService {
+  private normalizeReminderLeadHours(value: unknown): number[] {
+    const allowed = new Set([1, 6, 12, 24, 48, 72, 168]);
+    const arr = Array.isArray(value) ? value : [];
+    const cleaned = arr
+      .map((v) => (typeof v === 'number' ? v : Number(v)))
+      .filter((v) => Number.isInteger(v) && allowed.has(v));
+    const uniq = Array.from(new Set(cleaned)).sort((a, b) => a - b);
+    return uniq.length ? uniq : [24];
+  }
+
+  private mapPreferencesRow(row: Record<string, unknown>): NotificationPreferences {
+    return {
+      emailEnabled: Boolean(row.email_enabled),
+      smsEnabled: Boolean(row.sms_enabled),
+      inAppEnabled: row.in_app_enabled == null ? true : Boolean(row.in_app_enabled),
+      phone: (row.phone as string | null) ?? null,
+      perTypeOverrides:
+        row.per_type_overrides && typeof row.per_type_overrides === 'object'
+          ? (row.per_type_overrides as Record<string, boolean>)
+          : {},
+      reminderLeadHours: this.normalizeReminderLeadHours(row.reminder_lead_hours),
+      quietHoursStartMinutes:
+        row.quiet_hours_start == null ? null : Number(row.quiet_hours_start),
+      quietHoursEndMinutes: row.quiet_hours_end == null ? null : Number(row.quiet_hours_end),
+      quietHoursTimezone:
+        typeof row.quiet_hours_timezone === 'string' && row.quiet_hours_timezone.trim()
+          ? row.quiet_hours_timezone
+          : 'UTC',
+      reminderConsent: Boolean(row.reminder_consent),
+      reminderConsentAt: row.reminder_consent_at
+        ? new Date(row.reminder_consent_at as string).toISOString()
+        : null,
+    };
+  }
+
   async getNotificationPreferences(userId: string): Promise<NotificationPreferences> {
+    // Read-only; defaults apply when no profile/preferences row exists yet.
     const result = await query(
-      `SELECT email_enabled, sms_enabled, phone
-       FROM user_profiles
-       WHERE public_key = $1
+      `SELECT p.email_enabled, p.sms_enabled, p.phone,
+              np.in_app_enabled, np.digest_frequency, np.reminder_lead_hours,
+              np.quiet_hours_start, np.quiet_hours_end, np.quiet_hours_timezone,
+              np.reminder_consent, np.reminder_consent_at
+       FROM user_profiles p
+       LEFT JOIN user_notification_preferences np ON np.user_id = p.public_key
+       WHERE p.public_key = $1
        LIMIT 1`,
       [userId],
     );
 
     if (result.rows.length === 0) {
-      return {
-        emailEnabled: false,
-        smsEnabled: false,
-        phone: null,
-        perTypeOverrides: {},
-      };
+      return this.mapPreferencesRow({});
     }
 
-    const row = result.rows[0];
-    return {
-      emailEnabled: Boolean(row.email_enabled),
-      smsEnabled: Boolean(row.sms_enabled),
-      phone: (row.phone as string | null) ?? null,
-      perTypeOverrides: {},
-    };
+    return this.mapPreferencesRow(result.rows[0] as Record<string, unknown>);
   }
 
   async updateNotificationPreferences(
     userId: string,
-    payload: Pick<NotificationPreferences, 'emailEnabled' | 'smsEnabled' | 'phone'>,
+    payload: UpdateNotificationPreferencesInput,
   ): Promise<NotificationPreferences> {
-    const result = await query(
+    await query(
+      `INSERT INTO user_profiles (public_key)
+       VALUES ($1)
+       ON CONFLICT (public_key) DO NOTHING`,
+      [userId],
+    );
+
+    await query(
       `UPDATE user_profiles
        SET email_enabled = $2,
            sms_enabled = $3,
            phone = $4
-       WHERE public_key = $1
-       RETURNING email_enabled, sms_enabled, phone`,
+       WHERE public_key = $1`,
       [userId, payload.emailEnabled, payload.smsEnabled, payload.phone],
     );
 
-    const row = result.rows[0] ?? {
-      email_enabled: payload.emailEnabled,
-      sms_enabled: payload.smsEnabled,
-      phone: payload.phone,
-    };
+    await query(
+      `INSERT INTO user_notification_preferences
+         (user_id, email_enabled, sms_enabled, in_app_enabled, phone, digest_frequency,
+          reminder_lead_hours, quiet_hours_start, quiet_hours_end, quiet_hours_timezone,
+          reminder_consent, reminder_consent_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, 'off', $6::int[], $7, $8, $9, $10,
+               CASE WHEN $10::boolean = true THEN COALESCE((SELECT reminder_consent_at FROM user_notification_preferences WHERE user_id = $1), NOW()) ELSE NULL END,
+               NOW())
+       ON CONFLICT (user_id) DO UPDATE SET
+         email_enabled = EXCLUDED.email_enabled,
+         sms_enabled = EXCLUDED.sms_enabled,
+         in_app_enabled = EXCLUDED.in_app_enabled,
+         phone = EXCLUDED.phone,
+         reminder_lead_hours = EXCLUDED.reminder_lead_hours,
+         quiet_hours_start = EXCLUDED.quiet_hours_start,
+         quiet_hours_end = EXCLUDED.quiet_hours_end,
+         quiet_hours_timezone = EXCLUDED.quiet_hours_timezone,
+         reminder_consent = EXCLUDED.reminder_consent,
+         reminder_consent_at = CASE
+           WHEN EXCLUDED.reminder_consent = true AND user_notification_preferences.reminder_consent = false THEN NOW()
+           WHEN EXCLUDED.reminder_consent = true THEN COALESCE(user_notification_preferences.reminder_consent_at, NOW())
+           ELSE NULL
+         END,
+         updated_at = NOW()
+       RETURNING email_enabled, sms_enabled, in_app_enabled, phone, digest_frequency,
+                 reminder_lead_hours, quiet_hours_start, quiet_hours_end, quiet_hours_timezone,
+                 reminder_consent, reminder_consent_at`,
+      [
+        userId,
+        payload.emailEnabled,
+        payload.smsEnabled,
+        payload.inAppEnabled,
+        payload.phone,
+        this.normalizeReminderLeadHours(payload.reminderLeadHours),
+        payload.quietHoursStartMinutes,
+        payload.quietHoursEndMinutes,
+        payload.quietHoursTimezone || 'UTC',
+        payload.reminderConsent,
+      ],
+    );
 
-    return {
-      emailEnabled: Boolean(row.email_enabled),
-      smsEnabled: Boolean(row.sms_enabled),
-      phone: (row.phone as string | null) ?? null,
-      perTypeOverrides: {},
-    };
+    // Return the combined view (profile fields are source of truth for email/sms/phone).
+    return this.getNotificationPreferences(userId);
   }
 
   /**
-   * Persists a new notification and pushes it to any active SSE subscribers
-   * for that user.
+   * Persists an in-app notification and pushes it to any active SSE subscribers.
+   * Does NOT send external email/SMS (callers decide channels explicitly).
    */
-  async createNotification(params: CreateNotificationParams): Promise<Notification> {
+  async createInAppNotification(params: CreateNotificationParams): Promise<Notification> {
     const { userId, type, title, message, loanId, actionUrl } = params;
 
     const resolvedActionUrl = actionUrl ?? (loanId != null ? `/loans/${loanId}` : null);
@@ -252,10 +340,17 @@ class NotificationService {
 
     const notification = this.mapRow(result.rows[0]);
     this.broadcast(userId, notification);
+    return notification;
+  }
 
+  /**
+   * Persists a new notification and pushes it to any active SSE subscribers
+   * for that user. Also triggers external notifications (legacy behavior).
+   */
+  async createNotification(params: CreateNotificationParams): Promise<Notification> {
+    const notification = await this.createInAppNotification(params);
     // Also trigger external notifications
-    await this.notifyUserExternal(userId, message, type);
-
+    await this.notifyUserExternal(params.userId, params.message, params.type);
     return notification;
   }
 
@@ -327,6 +422,32 @@ class NotificationService {
     } catch (error) {
       logger.withContext().error('Error sending external notifications', { userId, error });
     }
+  }
+
+  /** Send email using stored profile preferences (used by reminder dispatcher). */
+  async sendEmailToUser(userId: string, message: string, type: NotificationType): Promise<void> {
+    const result = await query(
+      `SELECT email, email_enabled FROM user_profiles WHERE public_key = $1 LIMIT 1`,
+      [userId],
+    );
+    const user = result.rows[0];
+    if (!user?.email_enabled || !user?.email) return;
+    await sendEmail(String(user.email), message, type, true);
+  }
+
+  /** Send SMS using stored profile preferences (used by reminder dispatcher). */
+  async sendSmsToUser(userId: string, message: string, type: NotificationType): Promise<void> {
+    const result = await query(
+      `SELECT phone, sms_enabled FROM user_profiles WHERE public_key = $1 LIMIT 1`,
+      [userId],
+    );
+    const user = result.rows[0];
+    if (!user?.sms_enabled || !user?.phone) return;
+    // Only critical repayment/default types should go to SMS.
+    const smsEnabledForType =
+      type === 'repayment_due' || type === 'loan_defaulted' || type === 'loan_liquidated';
+    if (!smsEnabledForType) return;
+    await sendSMS(String(user.phone), message, true);
   }
 
   /**

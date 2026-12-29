@@ -1562,8 +1562,30 @@ export function useNotifications(
 export interface NotificationPreferences {
   emailEnabled: boolean;
   smsEnabled: boolean;
+  inAppEnabled: boolean;
   phone: string | null;
   perTypeOverrides: Record<string, boolean>;
+  digestFrequency?: "off" | "daily" | "weekly";
+  reminderLeadHours: number[];
+  quietHoursStartMinutes: number | null;
+  quietHoursEndMinutes: number | null;
+  quietHoursTimezone: string;
+  reminderConsent: boolean;
+  reminderConsentAt: string | null;
+}
+
+/** PUT /notifications/preferences payload (server-managed fields omitted). */
+export interface UpdateNotificationPreferencesPayload {
+  emailEnabled: boolean;
+  smsEnabled: boolean;
+  inAppEnabled: boolean;
+  phone: string | null;
+  perTypeOverrides?: Record<string, boolean>;
+  reminderLeadHours: number[];
+  quietHoursStartMinutes: number | null;
+  quietHoursEndMinutes: number | null;
+  quietHoursTimezone: string;
+  reminderConsent: boolean;
 }
 
 export function useNotificationPreferences(
@@ -1578,10 +1600,11 @@ export function useNotificationPreferences(
 
 export function useUpdateNotificationPreferences() {
   const queryClient = useQueryClient();
-  return useMutation<NotificationPreferences, Error, NotificationPreferences>({
+  return useMutation<NotificationPreferences, Error, UpdateNotificationPreferencesPayload>({
     mutationFn: (payload) =>
       apiFetch<NotificationPreferences>("/notifications/preferences", {
         method: "PUT",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
         body: JSON.stringify(payload),
       }),
     onSuccess: () => {

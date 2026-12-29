@@ -169,41 +169,63 @@ describe('notificationService', () => {
 
   describe('preferences and filtering', () => {
     it('reads and updates notification preferences for a user', async () => {
+      // getNotificationPreferences: single read-only select
       mockQuery
         .mockResolvedValueOnce({
-          rows: [{ email_enabled: true, sms_enabled: false, phone: '+14155552671' }],
+          rows: [{
+            email_enabled: true, sms_enabled: false, phone: '+14155552671',
+            in_app_enabled: true, digest_frequency: 'off', reminder_lead_hours: [24],
+            quiet_hours_start: null, quiet_hours_end: null, quiet_hours_timezone: 'UTC',
+            reminder_consent: false, reminder_consent_at: null,
+          }],
           rowCount: 1,
         })
+        // updateNotificationPreferences: ensure profile, update profile, upsert prefs, then getNotificationPreferences (3 queries)
+        .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // ensure profile
+        .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // update profile
+        .mockResolvedValueOnce({ rows: [{ email_enabled: true, sms_enabled: true }], rowCount: 1 }) // upsert prefs
         .mockResolvedValueOnce({
-          rows: [{ email_enabled: true, sms_enabled: true, phone: '+14155552671' }],
+          rows: [{
+            email_enabled: true, sms_enabled: true, phone: '+14155552671',
+            in_app_enabled: true, digest_frequency: 'off', reminder_lead_hours: [24, 72],
+            quiet_hours_start: 1320, quiet_hours_end: 420, quiet_hours_timezone: 'Africa/Lagos',
+            reminder_consent: true, reminder_consent_at: '2026-01-01T00:00:00.000Z',
+          }],
           rowCount: 1,
         });
 
       const prefs = await notificationService.getNotificationPreferences('user-pref-1');
-      expect(prefs).toEqual({
-        emailEnabled: true,
-        smsEnabled: false,
-        phone: '+14155552671',
-        perTypeOverrides: {},
-      });
+      expect(prefs.emailEnabled).toBe(true);
+      expect(prefs.smsEnabled).toBe(false);
+      expect(prefs.phone).toBe('+14155552671');
+      expect(prefs.inAppEnabled).toBe(true);
+      expect(prefs.reminderLeadHours).toEqual([24]);
+      expect(prefs.reminderConsent).toBe(false);
 
       const updated = await notificationService.updateNotificationPreferences('user-pref-1', {
         emailEnabled: true,
         smsEnabled: true,
+        inAppEnabled: true,
         phone: '+14155552671',
+        reminderLeadHours: [24, 72],
+        quietHoursStartMinutes: 1320,
+        quietHoursEndMinutes: 420,
+        quietHoursTimezone: 'Africa/Lagos',
+        reminderConsent: true,
       });
 
-      expect(updated).toEqual({
-        emailEnabled: true,
-        smsEnabled: true,
-        phone: '+14155552671',
-        perTypeOverrides: {},
-      });
-      expect(mockQuery).toHaveBeenNthCalledWith(
-        2,
-        expect.stringContaining('UPDATE user_profiles'),
-        ['user-pref-1', true, true, '+14155552671'],
-      );
+      expect(updated.emailEnabled).toBe(true);
+      expect(updated.smsEnabled).toBe(true);
+      expect(updated.phone).toBe('+14155552671');
+      expect(updated.reminderLeadHours).toEqual([24, 72]);
+      expect(updated.quietHoursStartMinutes).toBe(1320);
+      expect(updated.quietHoursEndMinutes).toBe(420);
+      expect(updated.quietHoursTimezone).toBe('Africa/Lagos');
+      expect(updated.reminderConsent).toBe(true);
+      // ensure profile was updated
+      const updateProfileCall = mockQuery.mock.calls.find((c) => String(c[0]).includes('UPDATE user_profiles'));
+      expect(updateProfileCall).toBeDefined();
+      expect(updateProfileCall?.[1]).toEqual(['user-pref-1', true, true, '+14155552671']);
     });
 
     it('filters notifications by type, status, and date windows', async () => {
